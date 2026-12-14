@@ -1,0 +1,3 @@
+# Devices apply versioned desired configuration
+
+Config Relay serves the latest version of each assigned JSON configuration, and devices poll for changes and apply them using local scripts. This fits an intermittently connected device that can converge by applying the latest settings without replaying intermediate versions, so the relay keeps only the current configuration body and tracks each device's last successful version and application failures. Removing an assignment stops delivery, while changes to settings already applied on a device require an explicit configuration update while it is still assigned.
