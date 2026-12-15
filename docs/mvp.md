@@ -1,32 +1,32 @@
 # Config Relay MVP
 
-## Развёртывание и доступ
+## Deployment and access
 
-Один приватный ChatGPT Site со штатным URL и базой D1. Владелец управляет приложением через вход с ChatGPT либо через административный HTTP API с отзывным ключом. Для запросов без браузера используется сервисный доступ Sites и отдельный ключ приложения, определяющий права вызывающей стороны.
+Deploy one private ChatGPT Site with its default URL and a D1 database. The owner manages the application by signing in with ChatGPT or calling the administrative HTTP API with a revocable key. Requests made outside a browser use Sites service access and a separate application key that determines the caller's permissions.
 
-Владелец регистрирует устройства вручную. Ключ устройства показывается при выдаче. Его можно отозвать или заменить с сохранением идентификатора устройства, назначений и истории. Устройство читает только свои назначения и отправляет только свои отчёты.
+The owner registers Devices manually. The Device key is shown when issued. The owner can revoke or replace it while retaining the Device ID, Assignments, and history. A Device can read only its own Assignments and submit only its own reports.
 
-## Данные и управление
+## Data and management
 
-- **Конфиг.** Имя, текущий JSON, номер версии и время обновления. Обновление настроек увеличивает версию. Предыдущие тела JSON не хранятся.
-- **Устройство.** Имя, состояние доступа и время последнего аутентифицированного запроса.
-- **Назначение.** Один конфиг для одного устройства. Конфиг можно назначить нескольким устройствам. Для каждого назначения сохраняются последняя успешно применённая версия и время применения.
-- **Ошибки применения.** Хранятся 30 дней и доступны в UI и через API. Одинаковые ошибки группируются по устройству, назначению, версии и ошибке. Запись показывает код, краткое сообщение, время первой и последней попытки и число повторов. В отчёт входят диагностические сведения без токенов, значений конфигурации и полного вывода скрипта.
+- **Configuration.** Stores a name, the current JSON, the version number, and the update time. Updating the settings advances the version. The system keeps only the current JSON body.
+- **Device.** Stores a name, access status, and Last Contact, the time of its most recent authenticated request.
+- **Assignment.** Links one Configuration to one Device. The same Configuration can be assigned to multiple Devices. Each Assignment records the last successfully applied version and when the Device applied it.
+- **Application Failures.** Records are kept for 30 days and are available through the UI and API. Identical failures are grouped by Device, Assignment, Configuration Version, and error. Each record shows the error code, a brief message, the first and last attempt times, and the repeat count. Reports contain diagnostic details and omit tokens, Configuration values, and full script output.
 
-Владелец может создавать, просматривать, обновлять и архивировать конфиги через UI и HTTP API. Оба способа также позволяют управлять устройствами и назначениями и просматривать результаты синхронизации. Архивирование выводит запись из активной синхронизации с сохранением сведений о применении. Архивирование устройства отзывает его ключ.
+The owner can create, view, update, and archive Configurations through the UI and HTTP API. Both interfaces also let the owner manage Devices and Assignments and view synchronization results. Archiving takes a record out of active synchronization while retaining its application records. Archiving a Device revokes its key.
 
-## Синхронизация
+## Synchronization
 
-1. Устройство опрашивает API с настраиваемым интервалом, по умолчанию раз в минуту. Когда назначения и версии совпадают с известными устройству, API возвращает короткий ответ.
-2. При изменении устройство получает актуальные назначения и версии конфигов. Локальный скрипт знает, как проверить JSON и применить настройки. Устройство может сразу применить последнюю версию.
-3. Устройство сообщает результат для конкретного назначения и версии. Успешный отчёт обновляет применённую версию. Повторный отчёт об одной попытке не считается новой попыткой. Запоздалый отчёт о старой версии не уменьшает применённую версию.
-4. Ошибка сохраняется и не сбрасывает последнюю успешно применённую версию. После успешного применения ошибка остаётся доступной в истории. UI показывает желаемую и применённую версии, время применения, последнюю связь и ошибку актуальной попытки.
+1. A Device polls the API at a configurable interval, once per minute by default. When its known Assignments and versions match the current state, the API returns a short response.
+2. When something changes, the Device receives the current Assignments and Configuration Versions. A local script validates the JSON and applies the settings. The Device can apply the latest version directly.
+3. The Device reports the result for a specific Assignment and version. A successful report updates the applied version. A duplicate report for the same attempt counts once. A late report for an older version leaves the newer applied version in place.
+4. The system records failures and retains the last successfully applied version. After a successful retry, the failure remains available in the history. The UI shows the desired and applied versions, the application time, Last Contact, and the error from the current attempt.
 
-Снятие назначения прекращает выдачу конфига и оставляет применённые настройки на устройстве. Если настройки нужно отключить, владелец отправляет соответствующий JSON и дожидается подтверждения перед снятием назначения.
+Removing an Assignment stops delivery of the Configuration and leaves the applied settings on the Device. To disable those settings, the owner sends the appropriate JSON and waits for confirmation before removing the Assignment.
 
-## Приёмка
+## Acceptance criteria
 
-- Владелец управляет тестовым конфигом через браузер и административными HTTP-запросами. Отдельная CLI-утилита не требуется.
-- Одно реальное устройство обращается к приватному опубликованному Site без браузера, получает тестовый JSON без секретов, применяет обновление и подтверждает его версию.
-- После намеренно вызванной ошибки UI показывает последнюю успешную версию, ошибку и время последней связи. Ошибка доступна через API. Успешный повтор закрывает текущую ошибку и сохраняет запись в истории.
-- Ключ устройства не даёт прав администратора. После отзыва ключа запросы устройства отклоняются.
+- The owner manages a test Configuration in the browser and through administrative HTTP requests. A separate CLI is outside the MVP scope.
+- One real Device accesses the published private Site without a browser, retrieves test JSON containing no secrets, applies an update, and confirms the version.
+- After an intentionally triggered failure, the UI shows the last successfully applied version, the error, and Last Contact. The error is also available through the API. A successful retry clears the current failure and retains the record in the history.
+- A Device key grants only Device permissions. The API rejects requests using a revoked Device key.
