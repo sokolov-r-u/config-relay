@@ -7,6 +7,7 @@ import worker from '../worker/index.js';
 function setup() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../drizzle/0000_configurations.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../drizzle/0001_devices_and_assignments.sql', import.meta.url), 'utf8'));
   const env = {
     DB: {
       prepare(sql) {
@@ -98,4 +99,91 @@ test('owner form rejects invalid JSON without storing a configuration', async ()
   assert.equal(invalid.status, 400);
   assert.match(await invalid.text(), /Invalid JSON/);
   assert.match(await (await request('/', { owner: true })).text(), /No configurations yet/);
+});
+
+test('owner assigns one configuration to multiple devices and device keys isolate delivery', async () => {
+  const request = setup();
+  const issued = await request('/admin-key', { owner: true, form: { action: 'issue' } });
+  const key = (await issued.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const register = async (name) => {
+    const response = await request('/api/devices', { key, body: JSON.stringify({ name }) });
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const first = await register('Router');
+  const second = await register('Laptop');
+  assert.match(first.key, /^[0-9a-f]{64}$/);
+  assert.notEqual(first.key, second.key);
+  assert.equal(first.lastContact, null);
+
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Shared","json":9007199254740993}',
+  })).json();
+  const privateConfig = await (await request('/api/configurations', {
+    key, body: '{"name":"Private","json":null}',
+  })).json();
+  const assign = async (deviceId, configurationId) => {
+    const response = await request('/api/assignments', {
+      key, body: JSON.stringify({ deviceId, configurationId }),
+    });
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const firstAssignment = await assign(first.id, config.id);
+  const secondAssignment = await assign(second.id, config.id);
+  await assign(second.id, privateConfig.id);
+
+  const delivery = '/api/device/assignments';
+  assert.equal((await request(delivery)).status, 401);
+  assert.equal((await request(delivery, { key })).status, 401);
+  const delivered = await request(delivery, { key: first.key });
+  assert.equal(delivered.status, 200);
+  const raw = await delivered.text();
+  assert.match(raw, /"json":9007199254740993/);
+  const assignments = JSON.parse(raw);
+  assert.deepEqual(assignments.map(({ id, configuration }) => [id, configuration.id, configuration.version]), [
+    [firstAssignment.id, config.id, 1],
+  ]);
+  assert.equal(assignments[0].configuration.updatedAt, config.updatedAt);
+  assert.equal((await request('/api/devices', { key: first.key })).status, 401);
+  assert.equal((await request('/api/configurations', { key: first.key })).status, 401);
+  assert.equal((await request('/api/assignments', {
+    key: first.key, body: JSON.stringify({ deviceId: first.id, configurationId: privateConfig.id }),
+  })).status, 401);
+
+  const devices = await (await request('/api/devices', { key })).json();
+  const contacted = devices.find(({ id }) => id === first.id);
+  assert.equal(new Date(contacted.lastContact).toISOString(), contacted.lastContact);
+  assert.equal(devices.find(({ id }) => id === second.id).lastContact, null);
+  assert.ok(devices.every((device) => !Object.hasOwn(device, 'key')));
+  const secondDelivery = await (await request(delivery, { key: second.key })).json();
+  assert.ok(secondDelivery.some(({ id }) => id === secondAssignment.id));
+  assert.ok(secondDelivery.every(({ id }) => id !== firstAssignment.id));
+});
+
+test('owner registers and assigns through forms, then sees Last Contact without the issued key', async () => {
+  const request = setup();
+  const created = await request('/configurations', {
+    owner: true, form: { name: '<Shared>', json: '{"enabled":true}' },
+  });
+  const configurationId = created.headers.get('location').split('/').at(-1);
+  assert.equal((await request('/devices', {
+    owner: true, origin: 'https://other.example', form: { name: 'Unexpected' },
+  })).status, 403);
+  const registered = await request('/devices', { owner: true, form: { name: '<Laptop>' } });
+  assert.equal(registered.status, 201);
+  const key = (await registered.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const devices = await (await request('/devices', { owner: true })).text();
+  assert.match(devices, /&lt;Laptop&gt;[\s\S]*Last Contact: Never/);
+  assert.doesNotMatch(devices, new RegExp(key));
+  const deviceId = devices.match(/name="deviceId" value="([^"]+)"/)[1];
+  const assignment = await request('/assignments', { owner: true, form: { deviceId, configurationId } });
+  assert.equal(assignment.status, 303);
+  const delivered = await (await request('/api/device/assignments', { key })).json();
+  assert.deepEqual(delivered.map(({ configuration }) => configuration.json), [{ enabled: true }]);
+  const refreshed = await (await request(assignment.headers.get('location'), { owner: true })).text();
+  assert.match(refreshed, /Last Contact: <time datetime="\d{4}-/);
+  assert.match(refreshed, /<a href="\/configurations\/[^"]+">&lt;Shared&gt;<\/a>/);
+  assert.doesNotMatch(refreshed, new RegExp(key));
+  assert.equal((await request('/assignments', { owner: true, form: { deviceId, configurationId } })).status, 409);
 });
