@@ -40,7 +40,7 @@ test('owner can create and revisit a named configuration after reload', async ()
   });
   assert.equal(response.status, 303);
   const detail = await request(response.headers.get('location'), { owner: true });
-  assert.match(await detail.text(), /Version 1[\s\S]*&quot;enabled&quot;: true/);
+  assert.match(await detail.text(), /Version 1[\s\S]*&quot;enabled&quot;:true/);
   const list = await request('/', { owner: true });
   assert.match(await list.text(), /&lt;router&gt;/);
 });
@@ -69,6 +69,13 @@ test('API creates, lists and reads with the current key and rejects former keys'
   assert.equal(new Date(configuration.updatedAt).toISOString(), configuration.updatedAt);
   const { json: _, ...metadata } = configuration;
   assert.deepEqual(await (await request(api, { key })).json(), [metadata]);
+
+  const largeNumber = await request(api, {
+    key, body: '{"name":"Precise","json":{"id":9007199254740993,"power":1e400}}',
+  });
+  assert.equal(largeNumber.status, 201);
+  const precise = await request(largeNumber.headers.get('location'), { key });
+  assert.match(await precise.text(), /"id":9007199254740993,"power":1e400/);
 
   const replacement = await issueKey();
   assert.equal((await request(api, { key })).status, 401);

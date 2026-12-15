@@ -50,18 +50,23 @@ async function list(db) {
 }
 
 async function read(db, id) {
-  const row = await db.prepare(`SELECT ${columns}, body FROM configurations WHERE id = ?`).bind(id).first();
-  if (!row) return null;
-  const { body, ...metadata } = row;
-  return { ...metadata, json: JSON.parse(body) };
+  return db.prepare(`SELECT ${columns}, body FROM configurations WHERE id = ?`).bind(id).first();
 }
 
-async function create(db, name, value) {
+async function create(db, name, body) {
   if (typeof name !== 'string' || !name.trim()) return null;
-  const configuration = { id: crypto.randomUUID(), name: name.trim(), version: 1, updatedAt: new Date().toISOString(), json: value };
-  await db.prepare('INSERT INTO configurations (id, name, body, updated_at) VALUES (?, ?, ?, ?)')
-    .bind(configuration.id, configuration.name, JSON.stringify(value), configuration.updatedAt).run();
-  return configuration;
+  return db.prepare(`INSERT INTO configurations (id, name, body, updated_at) VALUES (?, ?, ?, ?)
+    RETURNING ${columns}, body`)
+    .bind(crypto.randomUUID(), name.trim(), body, new Date().toISOString()).first();
+}
+
+function configurationResponse({ body, ...metadata }, status = 200, extra = {}) {
+  // Embed the validated JSON text without converting its numbers to JavaScript values.
+  const envelope = JSON.stringify(metadata);
+  return new Response(envelope.slice(0, -1) + ',"json":' + body + '}', {
+    status,
+    headers: { ...headers, 'Content-Type': 'application/json', ...extra },
+  });
 }
 
 async function digest(key) {
@@ -87,25 +92,27 @@ async function api(request, db, id) {
   if (request.method === 'GET') {
     if (!id) return json(await list(db));
     const configuration = await read(db, id);
-    return configuration ? json(configuration) : json({ error: 'Configuration not found' }, 404);
+    return configuration ? configurationResponse(configuration) : json({ error: 'Configuration not found' }, 404);
   }
   if (request.method === 'POST' && !id) {
+    const source = await request.text();
     let payload;
     try {
-      payload = await request.json();
+      payload = JSON.parse(source);
     } catch {
       return json({ error: 'Invalid JSON' }, 400);
     }
     if (!payload || !Object.hasOwn(payload, 'json')) return json({ error: 'Expected name and json' }, 400);
-    const configuration = await create(db, payload.name, payload.json);
+    const { body } = await db.prepare("SELECT ? -> '$.json' AS body").bind(source).first();
+    const configuration = await create(db, payload.name, body);
     return configuration
-      ? json(configuration, 201, { Location: '/api/configurations/' + configuration.id })
+      ? configurationResponse(configuration, 201, { Location: '/api/configurations/' + configuration.id })
       : json({ error: 'Name is required' }, 400);
   }
   return json({ error: 'Method not allowed' }, 405, { Allow: id ? 'GET' : 'GET, POST' });
 }
 
-function version(configuration) {
+function formatVersionAndUpdateTime(configuration) {
   const timestamp = escape(configuration.updatedAt);
   return `Version ${configuration.version} · Updated <time datetime="${timestamp}">${timestamp}</time>`;
 }
@@ -113,7 +120,7 @@ function version(configuration) {
 async function configurationList(db, error = '', name = '', source = '') {
   const configurations = await list(db);
   const items = configurations.map((configuration) =>
-    `<li><a href="/configurations/${configuration.id}">${escape(configuration.name)}</a><br>${version(configuration)}</li>`).join('');
+    `<li><a href="/configurations/${configuration.id}">${escape(configuration.name)}</a><br>${formatVersionAndUpdateTime(configuration)}</li>`).join('');
   return page('Configurations', `
     ${items ? `<ul>${items}</ul>` : '<p>No configurations yet.</p>'}
     <section><h2>Create a configuration</h2>
@@ -132,13 +139,12 @@ async function submitConfiguration(request, db) {
   const name = form.get('name');
   const source = form.get('json');
   if (typeof source !== 'string') return configurationList(db, 'Enter JSON.');
-  let value;
   try {
-    value = JSON.parse(source);
+    JSON.parse(source);
   } catch {
     return configurationList(db, 'Invalid JSON.', name ?? '', source);
   }
-  const configuration = await create(db, name, value);
+  const configuration = await create(db, name, source);
   return configuration
     ? redirect('/configurations/' + configuration.id)
     : configurationList(db, 'Name is required.', '', source);
@@ -188,7 +194,7 @@ async function route(request, db) {
   if (detail && request.method === 'GET') {
     const configuration = await read(db, detail[1]);
     if (configuration) return page(configuration.name,
-      `<p>${version(configuration)}</p><pre>${escape(JSON.stringify(configuration.json, null, 2))}</pre>`);
+      `<p>${formatVersionAndUpdateTime(configuration)}</p><pre>${escape(configuration.body)}</pre>`);
   }
   return page('Page not found', '', 404);
 }
