@@ -25,7 +25,7 @@ function setup() {
     const headers = new Headers();
     if (owner) headers.set('oai-authenticated-user-id', 'owner');
     if (key) headers.set('authorization', 'Bearer ' + key);
-    if (form) headers.set('origin', origin);
+    if (form || owner && body !== undefined) headers.set('origin', origin);
     return worker.fetch(new Request('https://relay.example' + path, {
       method: form || body !== undefined ? 'POST' : 'GET',
       headers,
@@ -170,6 +170,9 @@ test('owner registers and assigns through forms, then sees Last Contact without 
   assert.equal((await request('/devices', {
     owner: true, origin: 'https://other.example', form: { name: 'Unexpected' },
   })).status, 403);
+  for (const path of ['/devices', '/assignments']) {
+    assert.equal((await request(path, { owner: true, body: '{}' })).status, 400);
+  }
   const registered = await request('/devices', { owner: true, form: { name: '<Laptop>' } });
   assert.equal(registered.status, 201);
   const key = (await registered.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];

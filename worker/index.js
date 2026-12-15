@@ -96,7 +96,7 @@ function unauthorized() {
   return json({ error: 'Unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer' });
 }
 
-async function validKey(request, db) {
+async function validAdminKey(request, db) {
   const key = bearerKey(request);
   if (!key) return false;
   const row = await db.prepare('SELECT digest FROM admin_key WHERE id = 1').first();
@@ -108,7 +108,7 @@ async function validKey(request, db) {
 }
 
 async function api(request, db, id) {
-  if (!await validKey(request, db)) {
+  if (!await validAdminKey(request, db)) {
     return unauthorized();
   }
   if (request.method === 'GET') {
@@ -242,7 +242,7 @@ async function assignConfiguration(db, deviceId, configurationId) {
 }
 
 async function deviceAdministrationApi(request, db, pathname) {
-  if (!await validKey(request, db)) return unauthorized();
+  if (!await validAdminKey(request, db)) return unauthorized();
   const devices = pathname === '/api/devices';
   if (devices && request.method === 'GET') return json(await listDevices(db));
   if (request.method !== 'POST') {
@@ -334,8 +334,7 @@ async function devicesPage(db, error = '', status = 200) {
     </section>`, status);
 }
 
-async function submitDevice(request, db) {
-  const form = await request.formData();
+async function submitDevice(form, db) {
   const device = await registerDevice(db, form.get('name'));
   if (!device) return devicesPage(db, 'Name is required', 400);
   return page('Copy your device key', `
@@ -343,8 +342,7 @@ async function submitDevice(request, db) {
     <pre>${device.key}</pre><p><a href="/devices">Back to devices</a></p>`, 201);
 }
 
-async function submitAssignment(request, db) {
-  const form = await request.formData();
+async function submitAssignment(form, db) {
   const { error, status } = await assignConfiguration(db, form.get('deviceId'), form.get('configurationId'));
   return error ? devicesPage(db, error, status) : redirect('/devices');
 }
@@ -368,8 +366,15 @@ async function route(request, db) {
     return page('Forbidden', '', 403);
   }
   if (pathname === '/devices' && request.method === 'GET') return devicesPage(db);
-  if (pathname === '/devices' && request.method === 'POST') return submitDevice(request, db);
-  if (pathname === '/assignments' && request.method === 'POST') return submitAssignment(request, db);
+  if (request.method === 'POST' && (pathname === '/devices' || pathname === '/assignments')) {
+    let form;
+    try {
+      form = await request.formData();
+    } catch {
+      return devicesPage(db, 'Invalid form data', 400);
+    }
+    return pathname === '/devices' ? submitDevice(form, db) : submitAssignment(form, db);
+  }
   if (pathname === '/admin-key' && ['GET', 'POST'].includes(request.method)) return manageKey(request, db);
   if (pathname === '/configurations' && request.method === 'POST') return submitConfiguration(request, db);
   if (pathname === '/' && request.method === 'GET') return configurationList(db);
