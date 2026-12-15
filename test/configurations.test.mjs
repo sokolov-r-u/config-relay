@@ -58,6 +58,10 @@ test('API creates, lists and reads with the current key and rejects former keys'
 
   const key = await issueKey();
   assert.equal((await request(api, { key, body: '{' })).status, 400);
+  assert.equal((await request(api, { key, body: '{"name":"Router","json":1,"json":2}' })).status, 400);
+  const deep = '['.repeat(1000) + '0' + ']'.repeat(1000);
+  assert.equal((await request(api, { key, body: '{"name":"Router","json":' + deep + '}' })).status, 400);
+  assert.equal((await request('/configurations', { owner: true, form: { name: 'Router', json: deep } })).status, 400);
   const created = await request(api, { key, body: '{"name":"Router","json":null}' });
   assert.equal(created.status, 201);
   const location = created.headers.get('location');

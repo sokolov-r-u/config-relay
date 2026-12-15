@@ -22,8 +22,8 @@ For service requests, send both headers:
 | `GET /api/configurations` | Lists configuration metadata. |
 | `GET /api/configurations/{id}` | Reads configuration metadata and its `json` value. |
 
-The initial version is 1. Update times use UTC ISO 8601. Any JSON value is valid
-as the configuration body, including a scalar, an array, or null.
+The initial version is 1. Update times use UTC ISO 8601. The configuration body can be an object, array, scalar, or null, within the
+D1 JSON nesting limit.
 
 ## Local checks
 

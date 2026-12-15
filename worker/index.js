@@ -53,6 +53,11 @@ async function read(db, id) {
   return db.prepare(`SELECT ${columns}, body FROM configurations WHERE id = ?`).bind(id).first();
 }
 
+async function validJson(db, source) {
+  const { valid } = await db.prepare('SELECT json_valid(?) AS valid').bind(source).first();
+  return valid === 1;
+}
+
 async function create(db, name, body) {
   if (typeof name !== 'string' || !name.trim()) return null;
   return db.prepare(`INSERT INTO configurations (id, name, body, updated_at) VALUES (?, ?, ?, ?)
@@ -103,7 +108,13 @@ async function api(request, db, id) {
       return json({ error: 'Invalid JSON' }, 400);
     }
     if (!payload || !Object.hasOwn(payload, 'json')) return json({ error: 'Expected name and json' }, 400);
-    const { body } = await db.prepare("SELECT ? -> '$.json' AS body").bind(source).first();
+    if (!await validJson(db, source)) return json({ error: 'JSON exceeds the nesting limit' }, 400);
+    const { body, duplicates } = await db.prepare(`
+      SELECT ?1 -> '$.json' AS body,
+        COUNT(*) > COUNT(DISTINCT key) AS duplicates
+      FROM json_each(?1) WHERE key IN ('name', 'json')
+    `).bind(source).first();
+    if (duplicates) return json({ error: 'Send one name and one json field' }, 400);
     const configuration = await create(db, payload.name, body);
     return configuration
       ? configurationResponse(configuration, 201, { Location: '/api/configurations/' + configuration.id })
@@ -143,6 +154,9 @@ async function submitConfiguration(request, db) {
     JSON.parse(source);
   } catch {
     return configurationList(db, 'Invalid JSON.', name ?? '', source);
+  }
+  if (!await validJson(db, '{"json":' + source + '}')) {
+    return configurationList(db, 'JSON exceeds the nesting limit.', name ?? '', source);
   }
   const configuration = await create(db, name, source);
   return configuration
