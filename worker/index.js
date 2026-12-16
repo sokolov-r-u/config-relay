@@ -362,8 +362,13 @@ async function route(request, db) {
     }
     return page('Unauthorized', '', 401);
   }
-  if (request.method === 'POST' && request.headers.get('origin') !== origin) {
-    return page('Forbidden', '', 403);
+  if (request.method === 'POST') {
+    // Referrer-Policy can make Origin null on native form submissions.
+    const fetchSite = request.headers.get('sec-fetch-site');
+    const sameOrigin = fetchSite === null
+      ? request.headers.get('origin') === origin
+      : fetchSite === 'same-origin';
+    if (!sameOrigin) return page('Forbidden', '', 403);
   }
   if (pathname === '/devices' && request.method === 'GET') return devicesPage(db);
   if (request.method === 'POST' && (pathname === '/devices' || pathname === '/assignments')) {

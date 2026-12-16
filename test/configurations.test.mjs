@@ -21,10 +21,11 @@ function setup() {
       },
     },
   };
-  return (path, { owner, key, form, body, origin = 'https://relay.example' } = {}) => {
+  return (path, { owner, key, form, body, fetchSite, origin = 'https://relay.example' } = {}) => {
     const headers = new Headers();
     if (owner) headers.set('oai-authenticated-user-id', 'owner');
     if (key) headers.set('authorization', 'Bearer ' + key);
+    if (fetchSite) headers.set('sec-fetch-site', fetchSite);
     if (form || owner && body !== undefined) headers.set('origin', origin);
     return worker.fetch(new Request('https://relay.example' + path, {
       method: form || body !== undefined ? 'POST' : 'GET',
@@ -173,7 +174,15 @@ test('owner registers and assigns through forms, then sees Last Contact without 
   for (const path of ['/devices', '/assignments']) {
     assert.equal((await request(path, { owner: true, body: '{}' })).status, 400);
   }
-  const registered = await request('/devices', { owner: true, form: { name: '<Laptop>' } });
+  for (const fetchSite of ['cross-site', 'same-site', undefined]) {
+    const rejected = await request('/devices', {
+      owner: true, origin: 'null', fetchSite, form: { name: 'Unexpected' },
+    });
+    assert.equal(rejected.status, 403);
+  }
+  const registered = await request('/devices', {
+    owner: true, origin: 'null', fetchSite: 'same-origin', form: { name: '<Laptop>' },
+  });
   assert.equal(registered.status, 201);
   const key = (await registered.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
   const devices = await (await request('/devices', { owner: true })).text();
