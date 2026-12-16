@@ -17,12 +17,20 @@ The owner can create, view, update, and archive Configurations through the UI an
 
 ## Synchronization
 
-1. A Device polls the API at a configurable interval, once per minute by default. When its known Assignments and versions match the current state, the API returns a short response.
+1. A Device checks the API for its Assignments, Configuration Versions, and effective Polling Policy in one request. When its known state matches the current state, the API returns a short response. A changed Polling Policy takes effect when the Device receives and validates it.
 2. When something changes, the Device receives the current Assignments and Configuration Versions. A local script validates the JSON and applies the settings. The Device can apply the latest version directly.
 3. The Device reports the result for a specific Assignment and version. A successful report updates the applied version. A duplicate report for the same attempt counts once. A late report for an older version leaves the newer applied version in place.
 4. The system records failures and retains the last successfully applied version. After a successful retry, the failure remains available in the history. The UI shows the desired and applied versions, the application time, Last Contact, and the error from the current attempt.
 
 Removing an Assignment stops delivery of the Configuration and leaves the applied settings on the Device. To disable those settings, the owner sends the appropriate JSON and waits for confirmation before removing the Assignment.
+
+### Polling policy
+
+The owner stores each Polling Policy as a separate Configuration. The default policy applies to background polling unless the owner selects a policy for that Device. The synchronization client reads the effective policy directly from the synchronization response. Scheduled polling initially applies to the Mac client. The phone's synchronization trigger is deferred.
+
+A policy has a base interval and optional daily windows that override it in the Device's local time. Each window includes its start and excludes its end. Windows may cross midnight. Config Relay rejects overlapping windows when saving the policy, including overlaps across midnight.
+
+The client polls immediately on first launch. It persists the last valid policy and uses it when an update is unavailable or invalid. Until it has a valid policy, it uses a one-minute interval. After each poll, the next request is due at the earlier of the current interval's expiry and the next window boundary. If a poll becomes overdue while the Mac is asleep or offline, the client makes one request when it can reach the API again and schedules the next poll using the current window.
 
 ## Acceptance criteria
 

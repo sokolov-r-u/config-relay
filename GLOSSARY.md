@@ -24,3 +24,6 @@ A failed attempt by a **Device** to apply a specific **Configuration Version** f
 
 **Last Contact**:
 The most recent time Config Relay received a request authenticated as a given **Device**.
+
+**Polling Policy**:
+The schedule that determines how often a **Device** checks Config Relay for updates in the background. A default policy applies unless the Device has its own policy.
