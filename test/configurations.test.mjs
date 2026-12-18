@@ -8,6 +8,7 @@ function setup() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../drizzle/0000_configurations.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0001_devices_and_assignments.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../drizzle/0002_applied_state.sql', import.meta.url), 'utf8'));
   const env = {
     DB: {
       prepare(sql) {
@@ -21,14 +22,15 @@ function setup() {
       },
     },
   };
-  return (path, { owner, key, form, body, fetchSite, origin = 'https://relay.example' } = {}) => {
+  return (path, { owner, key, form, body, fetchSite, ifNoneMatch, method, origin = 'https://relay.example' } = {}) => {
     const headers = new Headers();
     if (owner) headers.set('oai-authenticated-user-id', 'owner');
     if (key) headers.set('authorization', 'Bearer ' + key);
     if (fetchSite) headers.set('sec-fetch-site', fetchSite);
+    if (ifNoneMatch) headers.set('if-none-match', ifNoneMatch);
     if (form || owner && body !== undefined) headers.set('origin', origin);
     return worker.fetch(new Request('https://relay.example' + path, {
-      method: form || body !== undefined ? 'POST' : 'GET',
+      method: method ?? (form || body !== undefined ? 'POST' : 'GET'),
       headers,
       body: form ? new URLSearchParams(form) : body,
     }), env);
@@ -198,4 +200,221 @@ test('owner registers and assigns through forms, then sees Last Contact without 
   assert.match(refreshed, /<a href="\/configurations\/[^"]+">&lt;Shared&gt;<\/a>/);
   assert.doesNotMatch(refreshed, new RegExp(key));
   assert.equal((await request('/assignments', { owner: true, form: { deviceId, configurationId } })).status, 409);
+});
+
+test('updating a Configuration advances its Configuration Version and keeps only the current body', async () => {
+  const request = setup();
+  const issued = await request('/admin-key', { owner: true, form: { action: 'issue' } });
+  const key = (await issued.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const created = await request('/api/configurations', {
+    key, body: '{"name":"Router","json":{"enabled":true}}',
+  });
+  const original = await created.json();
+  const path = '/api/configurations/' + original.id;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const updatedResponse = await request(path, {
+    key, method: 'PUT', body: '{"json":{"enabled":false,"port":9007199254740993}}',
+  });
+  assert.equal(updatedResponse.status, 200);
+  const raw = await updatedResponse.text();
+  assert.match(raw, /"port":9007199254740993/);
+  const updated = JSON.parse(raw);
+  assert.equal(updated.name, 'Router');
+  assert.equal(updated.version, 2);
+  assert.equal(updated.json.enabled, false);
+  assert.ok(updated.updatedAt > original.updatedAt);
+  assert.deepEqual(updated, await (await request(path, { key })).json());
+
+  assert.equal((await request(path, { key, method: 'PUT', body: '{' })).status, 400);
+  assert.equal((await request(path, {
+    key, method: 'PUT', body: '{"json":1,"json":2}',
+  })).status, 400);
+  const deep = '['.repeat(1000) + '0' + ']'.repeat(1000);
+  assert.equal((await request(path, {
+    key, method: 'PUT', body: '{"json":' + deep + '}',
+  })).status, 400);
+  assert.equal((await request('/api/configurations/missing', {
+    key, method: 'PUT', body: '{"json":null}',
+  })).status, 404);
+  assert.equal((await request(path, { key, method: 'PUT', body: '{"name":"","json":null}' })).status, 400);
+  assert.equal((await request(path, { method: 'PUT', body: '{"json":null}' })).status, 401);
+  assert.deepEqual(await (await request(path, { key })).json(), updated);
+});
+
+test('owner updates a Configuration through the edit form', async () => {
+  const request = setup();
+  const created = await request('/configurations', {
+    owner: true, form: { name: '<Router>', json: '{"enabled":true}' },
+  });
+  const location = created.headers.get('location');
+  const page = await request(location, { owner: true });
+  const html = await page.text();
+  assert.match(html, /<form method="post" action="\/configurations\/[^"]+">/);
+  assert.match(html, /name="json"[^>]*>\{&quot;enabled&quot;:true\}/);
+
+  assert.equal((await request(location, {
+    owner: true, origin: 'https://other.example', form: { name: 'Router', json: '{"enabled":false}' },
+  })).status, 403);
+  const invalid = await request(location, {
+    owner: true, form: { name: 'Router', json: '{' },
+  });
+  assert.equal(invalid.status, 400);
+  assert.match(await invalid.text(), /Invalid JSON/);
+  assert.match(await (await request(location, { owner: true })).text(), /Version 1/);
+
+  const updated = await request(location, {
+    owner: true, form: { name: '<Router v2>', json: '{"enabled":false}' },
+  });
+  assert.equal(updated.status, 303);
+  assert.equal(updated.headers.get('location'), location);
+  const detail = await (await request(location, { owner: true })).text();
+  assert.match(detail, /Version 2[\s\S]*&lt;Router v2&gt;/);
+  assert.match(detail, /\{&quot;enabled&quot;:false\}/);
+  assert.doesNotMatch(detail, /&quot;enabled&quot;:true/);
+});
+
+test('Device receives a short response while its Assignments and Configuration Versions are unchanged', async () => {
+  const request = setup();
+  const key = (await (await request('/admin-key', { owner: true, form: { action: 'issue' } }))
+    .text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const device = await (await request('/api/devices', { key, body: '{"name":"Router"}' })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  await request('/api/assignments', { key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }) });
+
+  const delivery = '/api/device/assignments';
+  const first = await request(delivery, { key: device.key });
+  assert.equal(first.status, 200);
+  const etag = first.headers.get('etag');
+  assert.match(etag, /^"[0-9a-f]+"$/);
+  const firstBody = await first.text();
+
+  const unchanged = await request(delivery, { key: device.key, ifNoneMatch: etag });
+  assert.equal(unchanged.status, 304);
+  assert.equal(unchanged.headers.get('etag'), etag);
+  assert.equal(await unchanged.text(), '');
+  assert.deepEqual(await (await request(delivery, { key: device.key, ifNoneMatch: etag })).text(), '');
+
+  await request('/api/configurations/' + config.id, {
+    key, method: 'PUT', body: '{"json":{"enabled":false}}',
+  });
+  const changed = await request(delivery, { key: device.key, ifNoneMatch: etag });
+  assert.equal(changed.status, 200);
+  const changedEtag = changed.headers.get('etag');
+  assert.notEqual(changedEtag, etag);
+  const changedRaw = await changed.text();
+  assert.notEqual(changedRaw, firstBody);
+  assert.match(changedRaw, /"version":2/);
+  assert.equal((await request(delivery, { key: device.key, ifNoneMatch: changedEtag })).status, 304);
+
+  const other = await (await request('/api/configurations', {
+    key, body: '{"name":"Extra","json":null}',
+  })).json();
+  await request('/api/assignments', { key, body: JSON.stringify({ deviceId: device.id, configurationId: other.id }) });
+  assert.equal((await request(delivery, { key: device.key, ifNoneMatch: changedEtag })).status, 200);
+});
+
+test('Device reports Applied State and owner sees desired Configuration Version and Applied State in the API', async () => {
+  const request = setup();
+  const key = (await (await request('/admin-key', { owner: true, form: { action: 'issue' } }))
+    .text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const register = async (name) => (await request('/api/devices', {
+    key, body: JSON.stringify({ name }),
+  })).json();
+  const router = await register('Router');
+  const laptop = await register('Laptop');
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  const extra = await (await request('/api/configurations', {
+    key, body: '{"name":"Extra","json":null}',
+  })).json();
+  const assign = async (deviceId, configurationId) => (await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId, configurationId }),
+  })).json();
+  await assign(router.id, config.id);
+  await assign(laptop.id, extra.id);
+  const delivered = await (await request('/api/device/assignments', { key: router.key })).json();
+  const assignmentId = delivered[0].id;
+
+  const before = (await (await request('/api/devices', { key })).json()).find(({ id }) => id === router.id);
+  assert.deepEqual(before.assignments, [{
+    id: assignmentId, configurationId: config.id, configurationName: 'Settings',
+    desiredVersion: 1, appliedVersion: null, appliedAt: null,
+  }]);
+
+  const report = (assignment, version, deviceKey = router.key) => request(
+    '/api/device/assignments/' + assignment + '/applied',
+    { key: deviceKey, body: JSON.stringify({ version }) },
+  );
+  assert.equal((await request('/api/device/assignments/' + assignmentId + '/applied', {
+    body: '{"version":1}',
+  })).status, 401);
+  assert.equal((await report(assignmentId, 1, key)).status, 401);
+  assert.equal((await report(assignmentId, 1, laptop.key)).status, 404);
+  assert.equal((await report('missing', 1)).status, 404);
+  for (const body of ['{', '{}', '{"version":0}', '{"version":1.5}', '{"version":"1"}']) {
+    assert.equal((await request('/api/device/assignments/' + assignmentId + '/applied', {
+      key: router.key, body,
+    })).status, 400);
+  }
+  await request('/api/configurations/' + config.id, { key, method: 'PUT', body: '{"json":2}' });
+  await request('/api/configurations/' + config.id, { key, method: 'PUT', body: '{"json":3}' });
+  assert.equal((await report(assignmentId, 4)).status, 400);
+
+  const applied = await report(assignmentId, 3);
+  assert.equal(applied.status, 200);
+  const appliedState = await applied.json();
+  assert.equal(appliedState.id, assignmentId);
+  assert.equal(appliedState.appliedVersion, 3);
+  assert.equal(new Date(appliedState.appliedAt).toISOString(), appliedState.appliedAt);
+
+  const after = (await (await request('/api/devices', { key })).json()).find(({ id }) => id === router.id);
+  const [assignment] = after.assignments;
+  assert.equal(assignment.desiredVersion, 3);
+  assert.equal(assignment.appliedVersion, 3);
+  assert.equal(assignment.appliedAt, appliedState.appliedAt);
+  assert.ok(after.lastContact);
+  const laptopState = (await (await request('/api/devices', { key })).json()).find(({ id }) => id === laptop.id);
+  assert.equal(laptopState.assignments[0].appliedVersion, null);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(await (await report(assignmentId, 3)).json(), appliedState);
+  assert.deepEqual(await (await report(assignmentId, 2)).json(), appliedState);
+  const unchanged = (await (await request('/api/devices', { key })).json()).find(({ id }) => id === router.id);
+  assert.equal(unchanged.assignments[0].appliedVersion, 3);
+  assert.equal(unchanged.assignments[0].appliedAt, appliedState.appliedAt);
+
+  await request('/api/configurations/' + config.id, { key, method: 'PUT', body: '{"json":4}' });
+  const next = await (await report(assignmentId, 4)).json();
+  assert.equal(next.appliedVersion, 4);
+  assert.ok(next.appliedAt > appliedState.appliedAt);
+});
+
+test('owner sees desired Configuration Version and Applied State on the Devices page', async () => {
+  const request = setup();
+  const key = (await (await request('/admin-key', { owner: true, form: { action: 'issue' } }))
+    .text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const device = await (await request('/api/devices', { key, body: '{"name":"Router"}' })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  await request('/api/assignments', { key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }) });
+  const assignmentId = (await (await request('/api/device/assignments', { key: device.key })).json())[0].id;
+
+  const before = await (await request('/devices', { owner: true })).text();
+  assert.match(before, /Desired version 1 · Not applied yet/);
+
+  const appliedAt = (await (await request('/api/device/assignments/' + assignmentId + '/applied', {
+    key: device.key, body: '{"version":1}',
+  })).json()).appliedAt;
+  const after = await (await request('/devices', { owner: true })).text();
+  assert.match(after, new RegExp('Desired version 1 · Applied version 1 at <time datetime="' + appliedAt + '">'));
+  assert.doesNotMatch(after, /Not applied yet/);
+
+  await request('/api/configurations/' + config.id, { key, method: 'PUT', body: '{"json":null}' });
+  const updated = await (await request('/devices', { owner: true })).text();
+  assert.match(updated, new RegExp('Desired version 2 · Applied version 1 at <time datetime="' + appliedAt + '">'));
 });

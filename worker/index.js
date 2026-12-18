@@ -107,6 +107,32 @@ async function validAdminKey(request, db) {
   return difference === 0;
 }
 
+async function configurationPayload(db, source, missingJsonError = 'Expected name and json') {
+  let payload;
+  try {
+    payload = JSON.parse(source);
+  } catch {
+    return { error: 'Invalid JSON' };
+  }
+  if (!payload || !Object.hasOwn(payload, 'json')) return { error: missingJsonError };
+  if (!await validJson(db, source)) return { error: 'JSON exceeds the nesting limit' };
+  const { body, duplicates } = await db.prepare(`
+    SELECT ?1 -> '$.json' AS body,
+      COUNT(*) > COUNT(DISTINCT key) AS duplicates
+    FROM json_each(?1) WHERE key IN ('name', 'json')
+  `).bind(source).first();
+  if (duplicates) return { error: 'Send one name and one json field' };
+  return { payload, body };
+}
+
+async function update(db, id, name, body) {
+  return db.prepare(`UPDATE configurations
+    SET name = COALESCE(?, name), body = ?, version = version + 1, updated_at = ?
+    WHERE id = ?
+    RETURNING ${columns}, body`)
+    .bind(name === undefined ? null : name.trim(), body, new Date().toISOString(), id).first();
+}
+
 async function api(request, db, id) {
   if (!await validAdminKey(request, db)) {
     return unauthorized();
@@ -118,26 +144,26 @@ async function api(request, db, id) {
   }
   if (request.method === 'POST' && !id) {
     const source = await request.text();
-    let payload;
-    try {
-      payload = JSON.parse(source);
-    } catch {
-      return json({ error: 'Invalid JSON' }, 400);
-    }
-    if (!payload || !Object.hasOwn(payload, 'json')) return json({ error: 'Expected name and json' }, 400);
-    if (!await validJson(db, source)) return json({ error: 'JSON exceeds the nesting limit' }, 400);
-    const { body, duplicates } = await db.prepare(`
-      SELECT ?1 -> '$.json' AS body,
-        COUNT(*) > COUNT(DISTINCT key) AS duplicates
-      FROM json_each(?1) WHERE key IN ('name', 'json')
-    `).bind(source).first();
-    if (duplicates) return json({ error: 'Send one name and one json field' }, 400);
+    const { payload, body, error } = await configurationPayload(db, source);
+    if (error) return json({ error }, 400);
     const configuration = await create(db, payload.name, body);
     return configuration
       ? configurationResponse(configuration, 201, { Location: '/api/configurations/' + configuration.id })
       : json({ error: 'Name is required' }, 400);
   }
-  return json({ error: 'Method not allowed' }, 405, { Allow: id ? 'GET' : 'GET, POST' });
+  if (request.method === 'PUT' && id) {
+    const source = await request.text();
+    const { payload, body, error } = await configurationPayload(db, source, 'Expected json');
+    if (error) return json({ error }, 400);
+    if (payload.name !== undefined && (typeof payload.name !== 'string' || !payload.name.trim())) {
+      return json({ error: 'Name is required' }, 400);
+    }
+    const configuration = await update(db, id, payload.name, body);
+    return configuration
+      ? configurationResponse(configuration)
+      : json({ error: 'Configuration not found' }, 404);
+  }
+  return json({ error: 'Method not allowed' }, 405, { Allow: id ? 'GET, PUT' : 'GET, POST' });
 }
 
 function formatVersionAndUpdateTime(configuration) {
@@ -162,23 +188,68 @@ async function configurationList(db, error = '', name = '', source = '') {
     <p><a href="/admin-key">Administrative API key</a></p>`, error ? 400 : 200);
 }
 
+async function jsonSourceError(db, source) {
+  if (typeof source !== 'string') return 'Enter JSON.';
+  try {
+    JSON.parse(source);
+  } catch {
+    return 'Invalid JSON.';
+  }
+  if (!await validJson(db, '{"json":' + source + '}')) return 'JSON exceeds the nesting limit.';
+  return '';
+}
+
 async function submitConfiguration(request, db) {
   const form = await request.formData();
   const name = form.get('name');
   const source = form.get('json');
-  if (typeof source !== 'string') return configurationList(db, 'Enter JSON.');
-  try {
-    JSON.parse(source);
-  } catch {
-    return configurationList(db, 'Invalid JSON.', name ?? '', source);
-  }
-  if (!await validJson(db, '{"json":' + source + '}')) {
-    return configurationList(db, 'JSON exceeds the nesting limit.', name ?? '', source);
-  }
+  const error = await jsonSourceError(db, source);
+  if (error) return configurationList(db, error, name ?? '', typeof source === 'string' ? source : '');
   const configuration = await create(db, name, source);
   return configuration
     ? redirect('/configurations/' + configuration.id)
     : configurationList(db, 'Name is required.', '', source);
+}
+
+function configurationDetail(configuration, {
+  error = '', name = configuration.name, source = configuration.body, status = 200,
+} = {}) {
+  return page(configuration.name, `
+    ${error ? `<p role="alert">${escape(error)}</p>` : ''}
+    <p>${formatVersionAndUpdateTime(configuration)}</p><pre>${escape(configuration.body)}</pre>
+    <section><h2>Edit configuration</h2>
+      <form method="post" action="/configurations/${escape(configuration.id)}">
+        <label for="edit-name">Name</label><input id="edit-name" name="name" value="${escape(name)}" required>
+        <label for="edit-json">JSON</label><textarea id="edit-json" name="json" rows="8" required>${escape(source)}</textarea>
+        <button>Update configuration</button>
+      </form>
+    </section>`, status);
+}
+
+async function submitConfigurationUpdate(request, db, id) {
+  const configuration = await read(db, id);
+  if (!configuration) return page('Page not found', '', 404);
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return configurationDetail(configuration, {
+      error: 'Invalid form data', name: configuration.name, source: configuration.body, status: 400,
+    });
+  }
+  const name = form.get('name');
+  const source = form.get('json');
+  const error = await jsonSourceError(db, source);
+  if (error) {
+    return configurationDetail(configuration, {
+      error, name: name ?? '', source: typeof source === 'string' ? source : '', status: 400,
+    });
+  }
+  if (typeof name !== 'string' || !name.trim()) {
+    return configurationDetail(configuration, { error: 'Name is required.', name: '', source, status: 400 });
+  }
+  const updated = await update(db, id, name, source);
+  return redirect('/configurations/' + updated.id);
 }
 
 async function manageKey(request, db) {
@@ -205,10 +276,21 @@ async function manageKey(request, db) {
 }
 
 async function listDevices(db) {
-  const { results } = await db.prepare(
-    'SELECT id, name, last_contact AS lastContact FROM devices ORDER BY name, id',
-  ).all();
-  return results;
+  const [{ results: devices }, { results: assignments }] = await Promise.all([
+    db.prepare('SELECT id, name, last_contact AS lastContact FROM devices ORDER BY name, id').all(),
+    db.prepare(`
+      SELECT a.device_id AS deviceId, a.id, a.configuration_id AS configurationId,
+        c.name AS configurationName, c.version AS desiredVersion,
+        a.applied_version AS appliedVersion, a.applied_at AS appliedAt
+      FROM assignments a JOIN configurations c ON c.id = a.configuration_id
+      ORDER BY a.id
+    `).all(),
+  ]);
+  return devices.map((device) => ({
+    ...device,
+    assignments: assignments.filter(({ deviceId }) => deviceId === device.id)
+      .map(({ deviceId, ...assignment }) => assignment),
+  }));
 }
 
 async function registerDevice(db, name) {
@@ -262,14 +344,18 @@ async function deviceAdministrationApi(request, db, pathname) {
   return json(assignment ?? { error }, status);
 }
 
-async function deviceAssignmentsApi(request, db) {
+async function authenticateAndTouchDevice(request, db) {
   const key = bearerKey(request);
-  if (!key) return unauthorized();
+  if (!key) return null;
   const now = new Date().toISOString();
-  const device = await db.prepare(`
+  return db.prepare(`
     UPDATE devices SET last_contact = MAX(COALESCE(last_contact, ?1), ?1)
     WHERE key_digest = ?2 RETURNING id
   `).bind(now, await digest(key)).first();
+}
+
+async function deviceAssignmentsApi(request, db) {
+  const device = await authenticateAndTouchDevice(request, db);
   if (!device) return unauthorized();
   if (request.method !== 'GET') {
     return json({ error: 'Method not allowed' }, 405, { Allow: 'GET' });
@@ -281,9 +367,52 @@ async function deviceAssignmentsApi(request, db) {
   `).bind(device.id).all();
   const assignments = results.map(({ assignmentId, ...configuration }) =>
     '{"id":' + JSON.stringify(assignmentId) + ',"configuration":' + configurationJson(configuration) + '}');
-  return new Response('[' + assignments.join(',') + ']', {
-    headers: { ...headers, 'Content-Type': 'application/json' },
+  const payload = '[' + assignments.join(',') + ']';
+  const etag = '"' + await digest(payload) + '"';
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (ifNoneMatch?.split(',').some((value) => value.trim() === etag)) {
+    return new Response(null, { status: 304, headers: { ...headers, ETag: etag } });
+  }
+  return new Response(payload, {
+    headers: { ...headers, 'Content-Type': 'application/json', ETag: etag },
   });
+}
+
+async function reportAppliedApi(request, db, assignmentId) {
+  const device = await authenticateAndTouchDevice(request, db);
+  if (!device) return unauthorized();
+  if (request.method !== 'POST') {
+    return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
+  }
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return json({ error: 'Invalid JSON' }, 400);
+  }
+  const version = payload?.version;
+  if (!Number.isInteger(version) || version < 1) {
+    return json({ error: 'Expected a positive integer version' }, 400);
+  }
+  const assignment = await db.prepare(`
+    SELECT c.version AS desiredVersion
+    FROM assignments a JOIN configurations c ON c.id = a.configuration_id
+    WHERE a.id = ? AND a.device_id = ?
+  `).bind(assignmentId, device.id).first();
+  if (!assignment) return json({ error: 'Assignment not found' }, 404);
+  if (version > assignment.desiredVersion) {
+    return json({ error: 'Version exceeds the current configuration version' }, 400);
+  }
+  const now = new Date().toISOString();
+  await db.prepare(`
+    UPDATE assignments SET applied_version = ?, applied_at = ?
+    WHERE id = ? AND (applied_version IS NULL OR applied_version < ?)
+  `).bind(version, now, assignmentId, version).run();
+  const state = await db.prepare(`
+    SELECT applied_version AS appliedVersion, applied_at AS appliedAt
+    FROM assignments WHERE id = ?
+  `).bind(assignmentId).first();
+  return json({ id: assignmentId, ...state });
 }
 
 async function devicesPage(db, error = '', status = 200) {
@@ -291,7 +420,8 @@ async function devicesPage(db, error = '', status = 200) {
     listDevices(db),
     list(db),
     db.prepare(`
-      SELECT a.device_id AS deviceId, c.id, c.name
+      SELECT a.device_id AS deviceId, c.id, c.name, c.version AS desiredVersion,
+        a.applied_version AS appliedVersion, a.applied_at AS appliedAt
       FROM assignments a JOIN configurations c ON c.id = a.configuration_id
       ORDER BY c.name, c.id
     `).all(),
@@ -304,8 +434,12 @@ async function devicesPage(db, error = '', status = 200) {
   const items = devices.map((device) => {
     const assigned = assignedByDevice.get(device.id) ?? [];
     const assignedIds = new Set(assigned.map(({ id }) => id));
-    const links = assigned.map(({ id, name }) =>
-      `<li><a href="/configurations/${escape(id)}">${escape(name)}</a></li>`).join('');
+    const links = assigned.map(({ id, name, desiredVersion, appliedVersion, appliedAt }) => {
+      const applied = appliedVersion == null
+        ? 'Not applied yet'
+        : `Applied version ${appliedVersion} at <time datetime="${escape(appliedAt)}">${escape(appliedAt)}</time>`;
+      return `<li><a href="/configurations/${escape(id)}">${escape(name)}</a><br>Desired version ${desiredVersion} · ${applied}</li>`;
+    }).join('');
     const options = configurations.filter(({ id }) => !assignedIds.has(id)).map(({ id, name }) =>
       `<option value="${escape(id)}">${escape(name)}</option>`).join('');
     const contact = device.lastContact
@@ -352,6 +486,8 @@ async function route(request, db) {
   const endpoint = pathname.match(/^\/api\/configurations(?:\/([\w-]+))?$/);
   if (endpoint) return api(request, db, endpoint[1]);
   if (pathname === '/api/device/assignments') return deviceAssignmentsApi(request, db);
+  const applied = pathname.match(/^\/api\/device\/assignments\/([\w-]+)\/applied$/);
+  if (applied) return reportAppliedApi(request, db, applied[1]);
   if (pathname === '/api/devices' || pathname === '/api/assignments') {
     return deviceAdministrationApi(request, db, pathname);
   }
@@ -386,9 +522,9 @@ async function route(request, db) {
   const detail = pathname.match(/^\/configurations\/([\w-]+)$/);
   if (detail && request.method === 'GET') {
     const configuration = await read(db, detail[1]);
-    if (configuration) return page(configuration.name,
-      `<p>${formatVersionAndUpdateTime(configuration)}</p><pre>${escape(configuration.body)}</pre>`);
+    if (configuration) return configurationDetail(configuration);
   }
+  if (detail && request.method === 'POST') return submitConfigurationUpdate(request, db, detail[1]);
   return page('Page not found', '', 404);
 }
 
