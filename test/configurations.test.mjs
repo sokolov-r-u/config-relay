@@ -9,6 +9,7 @@ function setup() {
   sqlite.exec(readFileSync(new URL('../drizzle/0000_configurations.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0001_devices_and_assignments.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0002_applied_state.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../drizzle/0003_application_failures.sql', import.meta.url), 'utf8'));
   const env = {
     DB: {
       prepare(sql) {
@@ -22,7 +23,7 @@ function setup() {
       },
     },
   };
-  return (path, { owner, key, form, body, fetchSite, ifNoneMatch, method, origin = 'https://relay.example' } = {}) => {
+  const request = (path, { owner, key, form, body, fetchSite, ifNoneMatch, method, origin = 'https://relay.example' } = {}) => {
     const headers = new Headers();
     if (owner) headers.set('oai-authenticated-user-id', 'owner');
     if (key) headers.set('authorization', 'Bearer ' + key);
@@ -35,6 +36,8 @@ function setup() {
       body: form ? new URLSearchParams(form) : body,
     }), env);
   };
+  request.sqlite = sqlite;
+  return request;
 }
 
 test('owner can create and revisit a named configuration after reload', async () => {
@@ -417,4 +420,175 @@ test('owner sees desired Configuration Version and Applied State on the Devices 
   await request('/api/configurations/' + config.id, { key, method: 'PUT', body: '{"json":null}' });
   const updated = await (await request('/devices', { owner: true })).text();
   assert.match(updated, new RegExp('Desired version 2 · Applied version 1 at <time datetime="' + appliedAt + '">'));
+});
+
+async function setupFailureFixture(request) {
+  const key = (await (await request('/admin-key', { owner: true, form: { action: 'issue' } }))
+    .text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const device = await (await request('/api/devices', { key, body: '{"name":"Router"}' })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  });
+  const assignmentId = (await (await request('/api/device/assignments', { key: device.key })).json())[0].id;
+  const reportFailure = (body, deviceKey = device.key) => request(
+    '/api/device/assignments/' + assignmentId + '/failed',
+    { key: deviceKey, body: typeof body === 'string' ? body : JSON.stringify(body) },
+  );
+  const reportApplied = (version) => request(
+    '/api/device/assignments/' + assignmentId + '/applied',
+    { key: device.key, body: JSON.stringify({ version }) },
+  );
+  return { key, device, config, assignmentId, reportFailure, reportApplied };
+}
+
+test('Device reports failures, equivalent attempts group and replaying one attempt counts once', async () => {
+  const request = setup();
+  const { key, device, config, assignmentId, reportFailure } = await setupFailureFixture(request);
+  const failurePath = '/api/device/assignments/' + assignmentId + '/failed';
+
+  assert.equal((await request(failurePath, { body: '{"version":1}' })).status, 401);
+  assert.equal((await request(failurePath, { key, body: '{"version":1}' })).status, 401);
+  assert.equal((await request(failurePath, {
+    body: JSON.stringify({ version: 1, code: 'invalid_json', message: 'Bad', attemptId: 'a' }),
+  })).status, 401);
+  const valid = { version: 1, code: 'invalid_json', message: 'Settings failed schema check', attemptId: 'attempt-1' };
+  assert.equal((await request('/api/device/assignments/missing/failed', {
+    key: device.key, body: JSON.stringify(valid),
+  })).status, 404);
+  assert.equal((await reportFailure('{')).status, 400);
+  for (const invalid of [
+    { version: 0, code: 'invalid_json', message: 'Bad', attemptId: 'a' },
+    { version: 2, code: 'invalid_json', message: 'Bad', attemptId: 'a' },
+    { version: 1, code: '', message: 'Bad', attemptId: 'a' },
+    { version: 1, code: 'has space', message: 'Bad', attemptId: 'a' },
+    { version: 1, code: 'x'.repeat(65), message: 'Bad', attemptId: 'a' },
+    { version: 1, code: 'invalid_json', message: '', attemptId: 'a' },
+    { version: 1, code: 'invalid_json', message: 'x'.repeat(201), attemptId: 'a' },
+    { version: 1, code: 'invalid_json', message: 'Bad', attemptId: '' },
+    { version: 1, code: 'invalid_json', message: 'Bad', attemptId: 'x'.repeat(129) },
+  ]) {
+    assert.equal((await reportFailure(invalid)).status, 400, JSON.stringify(invalid));
+  }
+
+  const first = await reportFailure({
+    ...valid,
+    token: 'super-secret-token',
+    configuration: { enabled: true },
+    output: 'full script output',
+  });
+  assert.equal(first.status, 200);
+  const group = await first.json();
+  assert.equal(group.assignmentId, assignmentId);
+  assert.equal(group.version, 1);
+  assert.equal(group.code, 'invalid_json');
+  assert.equal(group.message, 'Settings failed schema check');
+  assert.equal(group.count, 1);
+  assert.equal(group.clearedAt, null);
+  assert.equal(group.firstAt, group.lastAt);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const second = await (await reportFailure({ ...valid, attemptId: 'attempt-2' })).json();
+  assert.equal(second.id, group.id);
+  assert.equal(second.count, 2);
+  assert.equal(second.firstAt, group.firstAt);
+  assert.ok(second.lastAt > group.lastAt);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const replay = await (await reportFailure(valid)).json();
+  assert.equal(replay.id, group.id);
+  assert.equal(replay.count, 2);
+  assert.equal(replay.lastAt, second.lastAt);
+
+  const other = await (await reportFailure({
+    version: 1, code: 'timeout', message: 'Local script timed out', attemptId: 'attempt-3',
+  })).json();
+  assert.notEqual(other.id, group.id);
+  assert.equal(other.count, 1);
+
+  assert.equal((await request('/api/failures')).status, 401);
+  assert.equal((await request('/api/failures', { key: device.key })).status, 401);
+  const failures = await (await request('/api/failures', { key })).json();
+  assert.equal(failures.length, 2);
+  const stored = failures.find(({ id }) => id === group.id);
+  assert.equal(stored.deviceId, device.id);
+  assert.equal(stored.deviceName, 'Router');
+  assert.equal(stored.configurationId, config.id);
+  assert.equal(stored.configurationName, 'Settings');
+  assert.equal(stored.count, 2);
+  const serialized = JSON.stringify(failures);
+  assert.doesNotMatch(serialized, /super-secret-token|full script output|enabled/);
+
+  const page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, /Current failure:[\s\S]*<code>invalid_json<\/code> Settings failed schema check/);
+  assert.match(page, /2 attempts/);
+  assert.match(page, /<code>timeout<\/code> Local script timed out/);
+  assert.doesNotMatch(page, /super-secret-token|full script output/);
+});
+
+test('successful retry clears the current failure and keeps history while late success does not clear newer failures', async () => {
+  const request = setup();
+  const { key, config, reportFailure, reportApplied } = await setupFailureFixture(request);
+
+  await reportFailure({ version: 1, code: 'invalid_json', message: 'Bad v1', attemptId: 'f1' });
+  await request('/api/configurations/' + config.id, { key, method: 'PUT', body: '{"json":2}' });
+  const v2 = await (await reportFailure({
+    version: 2, code: 'invalid_json', message: 'Bad v2', attemptId: 'f2',
+  })).json();
+
+  const late = await reportApplied(1);
+  assert.equal(late.status, 200);
+  let failures = await (await request('/api/failures', { key })).json();
+  const v2Active = failures.find(({ id }) => id === v2.id);
+  assert.equal(v2Active.clearedAt, null);
+  let page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, /Current failure:[\s\S]*Bad v2/);
+
+  await reportApplied(2);
+  failures = await (await request('/api/failures', { key })).json();
+  assert.ok(failures.filter(({ version }) => version === 2).every(({ clearedAt }) => clearedAt));
+  page = await (await request('/devices', { owner: true })).text();
+  assert.doesNotMatch(page, /Current failure:/);
+  assert.match(page, /<code>invalid_json<\/code> Bad v2[\s\S]*Cleared <time/);
+
+  const recurring = await (await reportFailure({
+    version: 2, code: 'invalid_json', message: 'Bad v2', attemptId: 'f3',
+  })).json();
+  assert.notEqual(recurring.id, v2.id);
+  assert.equal(recurring.count, 1);
+  assert.equal(recurring.clearedAt, null);
+  failures = await (await request('/api/failures', { key })).json();
+  assert.equal(failures.filter(({ version }) => version === 2).length, 2);
+  page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, /Current failure:[\s\S]*Bad v2/);
+});
+
+test('application failure history is retained for 30 days and expired attempts are removed', async () => {
+  const request = setup();
+  const { key, reportFailure } = await setupFailureFixture(request);
+  const old = await (await reportFailure({
+    version: 1, code: 'old_error', message: 'Expired failure', attemptId: 'old-attempt',
+  })).json();
+  const thirtyOneDaysAgo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+  request.sqlite.prepare('UPDATE application_failures SET first_at = ?, last_at = ? WHERE id = ?')
+    .run(thirtyOneDaysAgo, thirtyOneDaysAgo, old.id);
+
+  assert.deepEqual(await (await request('/api/failures', { key })).json(), []);
+  assert.equal(request.sqlite.prepare('SELECT COUNT(*) AS count FROM failure_attempts').get().count, 0);
+  let page = await (await request('/devices', { owner: true })).text();
+  assert.doesNotMatch(page, /Expired failure/);
+
+  const recent = await (await reportFailure({
+    version: 1, code: 'recent_error', message: 'Recent failure', attemptId: 'recent-attempt',
+  })).json();
+  const twentyNineDaysAgo = new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString();
+  request.sqlite.prepare('UPDATE application_failures SET first_at = ?, last_at = ? WHERE id = ?')
+    .run(twentyNineDaysAgo, twentyNineDaysAgo, recent.id);
+  const failures = await (await request('/api/failures', { key })).json();
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].id, recent.id);
+  page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, /Recent failure/);
 });
