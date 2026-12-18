@@ -7,7 +7,8 @@ A small control plane for syncing device configuration and tracking applied stat
 
 Open the owner-private Config Relay Site, sign in with ChatGPT, and create a
 configuration by entering its name and JSON. Open its name in the list to view
-the JSON, version, and update time.
+the JSON, version, and update time, and use the edit form to update it. Each
+update advances the version and records only the current JSON body.
 
 Under **Administrative API key**, issue a key and copy it when shown. Replacing
 or revoking it invalidates the previous key. Keep the Site owner-private.
@@ -21,6 +22,7 @@ For service requests, send both headers:
 | `POST /api/configurations` | Accepts a JSON body such as `{"name":"Router","json":{"enabled":true}}`. Returns the configuration and its `Location` with status 201. |
 | `GET /api/configurations` | Lists configuration metadata. |
 | `GET /api/configurations/{id}` | Reads configuration metadata and its `json` value. |
+| `PUT /api/configurations/{id}` | Accepts a JSON body such as `{"json":{"enabled":false}}` with an optional `name`. Advances the version and update time and returns the updated configuration. |
 
 The initial version is 1. Update times use UTC ISO 8601. The configuration body can be an object, array, scalar, or null, within the
 D1 JSON nesting limit.
@@ -38,9 +40,14 @@ administrative key for management and the issued device key for delivery.
 | Key | Method and path | Result |
 | --- | --- | --- |
 | Administrative | `POST /api/devices` | Accepts `{"name":"Router"}` and returns `id`, `name`, `lastContact`, and the one-time `key`. |
-| Administrative | `GET /api/devices` | Lists registered devices with their `lastContact`, which is `null` before first contact. |
+| Administrative | `GET /api/devices` | Lists registered devices with their `lastContact` (`null` before first contact) and `assignments`. Each assignment includes `id`, `configurationId`, `configurationName`, `desiredVersion`, `appliedVersion`, and `appliedAt`. |
 | Administrative | `POST /api/assignments` | Accepts `deviceId` and `configurationId`, and returns the assignment's `id` and both IDs. Assigning the same configuration to the same device again returns 409. |
-| Device | `GET /api/device/assignments` | Returns the device's assignments as objects with `id` and `configuration`. Each configuration includes its `id`, `name`, `version`, `updatedAt`, and `json`. |
+| Device | `GET /api/device/assignments` | Returns the device's assignments as objects with `id` and `configuration`. Each configuration includes its `id`, `name`, `version`, `updatedAt`, and `json`. The response carries an `ETag`; sending it as `If-None-Match` returns 304 with no body while assignments and versions are unchanged. |
+| Device | `POST /api/device/assignments/{id}/applied` | Accepts `{"version":2}` for the device's own assignment and records its Applied State. Duplicate reports and late reports for older versions preserve the latest Applied State; reports newer than the desired version are rejected. |
+
+The Devices page shows each assignment's desired version, Applied State, and
+application time. Polling interval configuration is delivered separately as a
+Polling Policy.
 
 ## Local checks
 
