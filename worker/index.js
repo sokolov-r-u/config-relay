@@ -1,4 +1,4 @@
-import { minutesOfDay, validatePollingPolicy } from './polling-policy.js';
+import { minutesOfDay, validatePollingPolicy } from '../shared/polling-policy.js';
 
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const configurationKind = 'configuration';

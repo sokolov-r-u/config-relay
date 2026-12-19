@@ -1,4 +1,4 @@
-import { minutesOfDay, validatePollingPolicy } from '../worker/polling-policy.js';
+import { minutesOfDay, validatePollingPolicy } from '../shared/polling-policy.js';
 
 export { validatePollingPolicy };
 

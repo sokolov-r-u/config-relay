@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nextPollAt, PollingClient, validatePollingPolicy } from '../mac/polling-client.mjs';
+import { nextPollAt, PollingClient, validatePollingPolicy } from '../client/polling-client.mjs';
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const local = (hour, minute, day = 5) => new Date(2026, 0, day, hour, minute, 0, 0);
@@ -49,7 +49,7 @@ function memoryStore(initial = null) {
   };
 }
 
-test('Mac polling schedule uses the active window and the next boundary', () => {
+test('Polling schedule uses the active window and the next boundary', () => {
   assert.equal(validatePollingPolicy({ baseIntervalMinutes: 0 }).error, 'baseIntervalMinutes must be a positive integer');
   assert.match(validatePollingPolicy({
     baseIntervalMinutes: Number.MAX_SAFE_INTEGER,
@@ -98,7 +98,7 @@ test('Mac polling schedule uses the active window and the next boundary', () => 
   );
 });
 
-test('Mac client polls immediately and recalculates after accepting a changed policy', async () => {
+test('Device polling client polls immediately and recalculates after a changed Polling Policy', async () => {
   const clock = fakeClock(local(7, 45));
   const timers = fakeTimers();
   const store = memoryStore();
@@ -160,7 +160,7 @@ test('Mac client polls immediately and recalculates after accepting a changed po
   stop();
 });
 
-test('Mac client uses persisted policy on invalid updates and one minute before any valid policy', async () => {
+test('Device polling client uses persisted policy on invalid updates and one minute before any valid policy', async () => {
   const clock = fakeClock(local(10, 0));
   const timers = fakeTimers();
   const emptyStore = memoryStore();
@@ -206,7 +206,7 @@ test('Mac client uses persisted policy on invalid updates and one minute before 
   stop();
 });
 
-test('Mac client treats an explicit null policy as a reset to the one-minute fallback', async () => {
+test('Device polling client treats an explicit null policy as a reset to the one-minute fallback', async () => {
   const clock = fakeClock(local(10, 0));
   const timers = fakeTimers();
   const store = memoryStore({ baseIntervalMinutes: 30, windows: [] });
@@ -227,7 +227,7 @@ test('Mac client treats an explicit null policy as a reset to the one-minute fal
   stop();
 });
 
-test('Mac client makes one catch-up request after sleep and schedules from the current window', async () => {
+test('Device polling client makes one catch-up request after sleep and schedules from the current window', async () => {
   const clock = fakeClock(local(21, 0));
   const timers = fakeTimers();
   const store = memoryStore();

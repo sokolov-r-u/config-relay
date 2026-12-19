@@ -91,19 +91,20 @@ The Device synchronization response includes the effective Polling Policy, so a
 policy update is picked up on the next synchronization without a separate
 request.
 
-### Mac polling client
+### Device polling client
 
-`mac/polling-client.mjs` implements the Mac scheduling client and
-`mac/run.mjs` runs it with `CONFIG_RELAY_URL`, `CONFIG_RELAY_DEVICE_KEY`, and an
-optional `CONFIG_RELAY_STATE_FILE` (default
-`~/.config-relay/polling-policy.json`). The client polls immediately on launch,
-persists the last valid Polling Policy, tolerates invalid or unavailable policy
-updates, falls back to one minute before it has a valid policy, and sends one
-catch-up request after sleep or an outage before scheduling from the current
-Polling Window. A synchronization response with `pollingPolicy: null` is an
-authoritative no-policy state: the client clears its persisted policy and falls
-back to one minute. It sends `If-None-Match` so an unchanged configuration and
-policy still produces the 304 short response.
+`client/polling-client.mjs` implements the platform-neutral Device polling
+client and `client/run.mjs` runs it with `CONFIG_RELAY_URL`,
+`CONFIG_RELAY_DEVICE_KEY`, and an optional `CONFIG_RELAY_STATE_FILE` (default
+`~/.config-relay/polling-policy.json`). Platform-specific launchers can be added
+separately. The client polls immediately on launch, persists the last
+valid Polling Policy, tolerates invalid or unavailable policy updates, falls
+back to one minute before it has a valid policy, and sends one catch-up request
+after sleep or an outage before scheduling from the current Polling Window. A
+synchronization response with `pollingPolicy: null` is an authoritative
+no-policy state: the client clears its persisted policy and falls back to one
+minute. It sends `If-None-Match` so an unchanged configuration and policy still
+produces the 304 short response.
 
 ## Local checks
 
