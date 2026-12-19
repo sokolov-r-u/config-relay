@@ -26,11 +26,11 @@ Removing an Assignment stops delivery of the Configuration and leaves the applie
 
 ### Polling policy
 
-The owner stores each Polling Policy as a separate Configuration. The default policy applies to background polling unless the owner selects a policy for that Device. The synchronization client reads the effective policy directly from the synchronization response. Scheduled polling initially applies to the Mac client. The phone's synchronization trigger is deferred.
+The owner stores each Polling Policy as a separate Configuration. The default policy applies to background polling unless the owner selects a policy for that Device. The Device polling client reads the effective policy directly from the synchronization response. The polling client is platform-neutral; scheduled polling initially applies to Mac Devices. The phone's synchronization trigger is deferred.
 
 A policy has a base interval and optional daily windows that override it in the Device's local time. Each window includes its start and excludes its end. Windows may cross midnight. Config Relay rejects overlapping windows when saving the policy, including overlaps across midnight.
 
-The client polls immediately on first launch. It persists the last valid policy and uses it when an update is unavailable or invalid. Until it has a valid policy, it uses a one-minute interval. After each poll, the next request is due at the earlier of the current interval's expiry and the next window boundary. If a poll becomes overdue while the Mac is asleep or offline, the client makes one request when it can reach the API again and schedules the next poll using the current window.
+The client polls immediately on first launch. It persists the last valid policy and uses it when an update is unavailable or invalid. Until it has a valid policy, it uses a one-minute interval. After each poll, the next request is due at the earlier of the current interval's expiry and the next window boundary. If a poll becomes overdue while the Device is asleep or offline, the client makes one request when it can reach the API again and schedules the next poll using the current window.
 
 ## Acceptance criteria
 

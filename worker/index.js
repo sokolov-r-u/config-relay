@@ -1,4 +1,8 @@
+import { minutesOfDay, validatePollingPolicy } from '../shared/polling-policy.js';
+
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+const configurationKind = 'configuration';
+const pollingPolicyKind = 'polling_policy';
 const columns = 'id, name, version, updated_at AS updatedAt, archived_at AS archivedAt';
 const failureColumns = (prefix = '') => `${prefix}id, ${prefix}assignment_id AS assignmentId,
   ${prefix}configuration_version AS version, ${prefix}code, ${prefix}message,
@@ -43,7 +47,7 @@ function page(title, content, status = 200) {
   button { margin-top: .75rem; cursor: pointer; }
   li { margin-block: .5rem; }
 </style>
-<body><header><nav aria-label="Main"><a href="/">Config Relay</a> · <a href="/devices">Devices</a></nav></header><main><h1>${escape(title)}</h1>${content}</main></body></html>`, {
+<body><header><nav aria-label="Main"><a href="/">Config Relay</a> · <a href="/devices">Devices</a> · <a href="/polling-policies">Polling policies</a></nav></header><main><h1>${escape(title)}</h1>${content}</main></body></html>`, {
     status,
     headers: {
       ...headers,
@@ -58,15 +62,16 @@ function redirect(location) {
   return new Response(null, { status: 303, headers: { ...headers, Location: location } });
 }
 
-async function list(db) {
+async function list(db, kind = configurationKind) {
   const { results } = await db.prepare(
-    `SELECT ${columns} FROM configurations ORDER BY updated_at DESC, id`,
-  ).all();
+    `SELECT ${columns} FROM configurations WHERE kind = ? ORDER BY updated_at DESC, id`,
+  ).bind(kind).all();
   return results;
 }
 
-async function read(db, id) {
-  return db.prepare(`SELECT ${columns}, body FROM configurations WHERE id = ?`).bind(id).first();
+async function read(db, id, kind = configurationKind) {
+  return db.prepare(`SELECT ${columns}, body FROM configurations WHERE id = ? AND kind = ?`)
+    .bind(id, kind).first();
 }
 
 async function validJson(db, source) {
@@ -74,11 +79,11 @@ async function validJson(db, source) {
   return valid === 1;
 }
 
-async function create(db, name, body) {
+async function create(db, name, body, kind = configurationKind) {
   if (typeof name !== 'string' || !name.trim()) return null;
-  return db.prepare(`INSERT INTO configurations (id, name, body, updated_at) VALUES (?, ?, ?, ?)
+  return db.prepare(`INSERT INTO configurations (id, name, body, updated_at, kind) VALUES (?, ?, ?, ?, ?)
     RETURNING ${columns}, body`)
-    .bind(crypto.randomUUID(), name.trim(), body, new Date().toISOString()).first();
+    .bind(crypto.randomUUID(), name.trim(), body, new Date().toISOString(), kind).first();
 }
 
 function configurationJson({ body, ...metadata }) {
@@ -141,12 +146,12 @@ async function configurationPayload(db, source, missingJsonError = 'Expected nam
   return { payload, body };
 }
 
-async function update(db, id, name, body) {
+async function update(db, id, name, body, kind = configurationKind) {
   return db.prepare(`UPDATE configurations
     SET name = COALESCE(?, name), body = ?, version = version + 1, updated_at = ?
-    WHERE id = ?
+    WHERE id = ? AND kind = ?
     RETURNING ${columns}, body`)
-    .bind(name === undefined ? null : name.trim(), body, new Date().toISOString(), id).first();
+    .bind(name === undefined ? null : name.trim(), body, new Date().toISOString(), id, kind).first();
 }
 
 async function api(request, db, id) {
@@ -185,19 +190,168 @@ async function api(request, db, id) {
   return json({ error: 'Method not allowed' }, 405, { Allow: id ? 'GET, PUT' : 'GET, POST' });
 }
 
+async function archiveRecord(db, id, kind) {
+  const archivedAt = new Date().toISOString();
+  return db.prepare(`
+    UPDATE configurations SET archived_at = COALESCE(archived_at, ?)
+    WHERE id = ? AND kind = ? RETURNING ${columns}, body
+  `).bind(archivedAt, id, kind).first();
+}
+
 async function archiveConfigurationApi(request, db, id) {
   if (!await validAdminKey(request, db)) return unauthorized();
   if (request.method !== 'POST') {
     return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
   }
-  const archivedAt = new Date().toISOString();
-  const archived = await db.prepare(`
-    UPDATE configurations SET archived_at = COALESCE(archived_at, ?)
-    WHERE id = ? RETURNING ${columns}, body
-  `).bind(archivedAt, id).first();
+  const archived = await archiveRecord(db, id, configurationKind);
   return archived
     ? configurationResponse(archived)
     : json({ error: 'Configuration not found' }, 404);
+}
+
+function policyBodyError(body) {
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { error: 'Invalid Polling Policy JSON' };
+  }
+  return validatePollingPolicy(parsed);
+}
+
+async function pollingPoliciesApi(request, db, id) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method === 'GET') {
+    if (!id) return json(await list(db, pollingPolicyKind));
+    const policy = await read(db, id, pollingPolicyKind);
+    return policy
+      ? configurationResponse(policy)
+      : json({ error: 'Polling policy not found' }, 404);
+  }
+  if (request.method === 'POST' && !id) {
+    const source = await request.text();
+    const { payload, body, error } = await configurationPayload(db, source);
+    if (error) return json({ error }, 400);
+    if (!Object.hasOwn(payload, 'name') || typeof payload.name !== 'string' || !payload.name.trim()) {
+      return json({ error: 'Name is required' }, 400);
+    }
+    const parsed = policyBodyError(body);
+    if (parsed.error) return json({ error: parsed.error }, 400);
+    const policy = await create(db, payload.name, body, pollingPolicyKind);
+    return configurationResponse(policy, 201, { Location: '/api/polling-policies/' + policy.id });
+  }
+  if (request.method === 'PUT' && id) {
+    const source = await request.text();
+    const { payload, body, error } = await configurationPayload(db, source, 'Expected json');
+    if (error) return json({ error }, 400);
+    if (payload.name !== undefined && (typeof payload.name !== 'string' || !payload.name.trim())) {
+      return json({ error: 'Name is required' }, 400);
+    }
+    const parsed = policyBodyError(body);
+    if (parsed.error) return json({ error: parsed.error }, 400);
+    const existing = await read(db, id, pollingPolicyKind);
+    if (!existing) return json({ error: 'Polling policy not found' }, 404);
+    if (existing.archivedAt) return json({ error: 'Polling policy is archived' }, 409);
+    const policy = await update(db, id, payload.name, body, pollingPolicyKind);
+    return policy
+      ? configurationResponse(policy)
+      : json({ error: 'Polling policy not found' }, 404);
+  }
+  return json({ error: 'Method not allowed' }, 405, { Allow: id ? 'GET, PUT' : 'GET, POST' });
+}
+
+async function clearArchivedPolicyReferences(db, id) {
+  await db.prepare('UPDATE devices SET polling_policy_id = NULL WHERE polling_policy_id = ?')
+    .bind(id).run();
+  await db.prepare(`
+    UPDATE relay_settings SET default_polling_policy_id = NULL WHERE default_polling_policy_id = ?
+  `).bind(id).run();
+}
+
+async function archivePollingPolicy(db, id) {
+  const archived = await archiveRecord(db, id, pollingPolicyKind);
+  if (archived) await clearArchivedPolicyReferences(db, id);
+  return archived;
+}
+
+async function archivePollingPolicyApi(request, db, id) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method !== 'POST') {
+    return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
+  }
+  const archived = await archivePollingPolicy(db, id);
+  return archived
+    ? configurationResponse(archived)
+    : json({ error: 'Polling policy not found' }, 404);
+}
+
+async function getDefaultPolicyId(db) {
+  const row = await db.prepare(`
+    SELECT default_polling_policy_id AS policyId FROM relay_settings WHERE id = 1
+  `).first();
+  return row?.policyId ?? null;
+}
+
+async function setDefaultPolicy(db, policyId) {
+  await db.prepare(`
+    INSERT INTO relay_settings (id, default_polling_policy_id) VALUES (1, ?)
+    ON CONFLICT(id) DO UPDATE SET default_polling_policy_id = excluded.default_polling_policy_id
+  `).bind(policyId).run();
+}
+
+async function getActivePolicy(db, id) {
+  if (!id) return null;
+  return db.prepare(`
+    SELECT id, name, version, updated_at AS updatedAt, body FROM configurations
+    WHERE id = ? AND kind = ? AND archived_at IS NULL
+  `).bind(id, pollingPolicyKind).first();
+}
+
+async function parsePolicyIdRequest(request) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return { error: 'Invalid JSON', status: 400 };
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Object.hasOwn(payload, 'policyId')) {
+    return { error: 'Expected policyId', status: 400 };
+  }
+  const policyId = payload.policyId;
+  if (policyId !== null && (typeof policyId !== 'string' || !policyId)) {
+    return { error: 'Expected policyId', status: 400 };
+  }
+  return { policyId };
+}
+
+async function setDevicePolicy(db, id, policyId) {
+  const existing = await db.prepare('SELECT archived_at AS archivedAt FROM devices WHERE id = ?')
+    .bind(id).first();
+  if (!existing) return { error: 'Device not found', status: 404 };
+  if (existing.archivedAt) return { error: 'Device is archived', status: 409 };
+  if (policyId !== null && !await getActivePolicy(db, policyId)) {
+    return { error: 'Polling policy not found', status: 404 };
+  }
+  await db.prepare('UPDATE devices SET polling_policy_id = ? WHERE id = ?')
+    .bind(policyId, id).run();
+  return { id, pollingPolicyId: policyId };
+}
+
+async function defaultPollingPolicyApi(request, db) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method === 'GET') {
+    return json({ policyId: await getDefaultPolicyId(db) });
+  }
+  if (request.method !== 'PUT') {
+    return json({ error: 'Method not allowed' }, 405, { Allow: 'GET, PUT' });
+  }
+  const parsed = await parsePolicyIdRequest(request);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  if (parsed.policyId !== null && !await getActivePolicy(db, parsed.policyId)) {
+    return json({ error: 'Polling policy not found' }, 404);
+  }
+  await setDefaultPolicy(db, parsed.policyId);
+  return json({ policyId: parsed.policyId });
 }
 
 function formatVersionAndUpdateTime(configuration) {
@@ -304,11 +458,161 @@ async function submitConfigurationUpdate(request, db, id) {
 }
 
 async function archiveConfiguration(db, id) {
-  const archivedAt = new Date().toISOString();
-  return db.prepare(`
-    UPDATE configurations SET archived_at = COALESCE(archived_at, ?)
-    WHERE id = ? RETURNING id
-  `).bind(archivedAt, id).first();
+  return archiveRecord(db, id, configurationKind);
+}
+
+async function policyFormError(db, source) {
+  if (typeof source !== 'string') return { error: 'Enter a Polling Policy JSON object.' };
+  let parsed;
+  try {
+    parsed = JSON.parse(source);
+  } catch {
+    return { error: 'Invalid JSON.' };
+  }
+  if (!await validJson(db, '{"json":' + source + '}')) {
+    return { error: 'JSON exceeds the nesting limit.' };
+  }
+  const result = validatePollingPolicy(parsed);
+  return result.error ? { error: result.error + '.' } : {};
+}
+
+const policyExample = '{"baseIntervalMinutes":60,"windows":[{"start":"22:00","end":"07:00","intervalMinutes":240}]}';
+
+async function pollingPolicyListPage(db, {
+  error = '', name = '', source = '', status = 200,
+} = {}) {
+  const [policies, defaultPolicyId] = await Promise.all([
+    list(db, pollingPolicyKind),
+    getDefaultPolicyId(db),
+  ]);
+  const activePolicies = policies.filter((policy) => !policy.archivedAt);
+  const items = policies.map((policy) => {
+    const archived = policy.archivedAt ? ' · Archived' : '';
+    const isDefault = policy.id === defaultPolicyId ? ' · Default' : '';
+    return `<li><a href="/polling-policies/${escape(policy.id)}">${escape(policy.name)}</a><br>${formatVersionAndUpdateTime(policy)}${isDefault}${archived}</li>`;
+  }).join('');
+  const defaultOptions = activePolicies.map((policy) =>
+    `<option value="${escape(policy.id)}"${policy.id === defaultPolicyId ? ' selected' : ''}>${escape(policy.name)}</option>`).join('');
+  return page('Polling policies', `
+    ${error ? `<p role="alert">${escape(error)}</p>` : ''}
+    ${items ? `<ul>${items}</ul>` : '<p>No polling policies yet.</p>'}
+    <section><h2>Default polling policy</h2>
+      <form method="post" action="/polling-policies/default">
+        <label>Policy <select name="policyId">
+          <option value=""${defaultPolicyId ? '' : ' selected'}>No default policy</option>
+          ${defaultOptions}
+        </select></label>
+        <button>Save default policy</button>
+      </form>
+    </section>
+    <section><h2>Create a polling policy</h2>
+      <form method="post" action="/polling-policies">
+        <label for="policy-name">Name</label><input id="policy-name" name="name" value="${escape(name)}" required>
+        <label for="policy-json">Policy JSON</label>
+        <textarea id="policy-json" name="json" rows="8" required placeholder="${escape(policyExample)}">${escape(source)}</textarea>
+        <p>Use <code>baseIntervalMinutes</code> and optional daily local-time <code>windows</code> with <code>start</code>, <code>end</code>, and <code>intervalMinutes</code>.</p>
+        <button>Create polling policy</button>
+      </form>
+    </section>`, status);
+}
+
+function pollingPolicyDetail(policy, {
+  error = '', name = policy.name, source = policy.body, status = 200,
+} = {}) {
+  const archived = policy.archivedAt
+    ? ` · Archived <time datetime="${escape(policy.archivedAt)}">${escape(policy.archivedAt)}</time>`
+    : '';
+  const editing = policy.archivedAt
+    ? '<p>This polling policy is archived and is no longer delivered to Devices.</p>'
+    : `<form method="post" action="/polling-policies/${escape(policy.id)}">
+        <label for="edit-policy-name">Name</label><input id="edit-policy-name" name="name" value="${escape(name)}" required>
+        <label for="edit-policy-json">Policy JSON</label><textarea id="edit-policy-json" name="json" rows="8" required>${escape(source)}</textarea>
+        <button>Update polling policy</button>
+      </form>`;
+  const archiving = policy.archivedAt
+    ? ''
+    : `<form method="post" action="/polling-policies/${escape(policy.id)}/archive">
+        <button>Archive polling policy</button>
+      </form>`;
+  return page(policy.name, `
+    ${error ? `<p role="alert">${escape(error)}</p>` : ''}
+    <p>${formatVersionAndUpdateTime(policy)}${archived}</p><pre>${escape(policy.body)}</pre>
+    <section><h2>Edit polling policy</h2>${editing}</section>
+    ${archiving}`, status);
+}
+
+async function submitPollingPolicy(request, db) {
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return pollingPolicyListPage(db, { error: 'Invalid form data', status: 400 });
+  }
+  const name = form.get('name');
+  const source = form.get('json');
+  const parsed = await policyFormError(db, source);
+  if (parsed.error) {
+    return pollingPolicyListPage(db, {
+      error: parsed.error, name: name ?? '', source: typeof source === 'string' ? source : '', status: 400,
+    });
+  }
+  const policy = await create(db, name, source, pollingPolicyKind);
+  return policy
+    ? redirect('/polling-policies/' + policy.id)
+    : pollingPolicyListPage(db, {
+      error: 'Name is required.', name: '', source: typeof source === 'string' ? source : '', status: 400,
+    });
+}
+
+async function submitPollingPolicyUpdate(request, db, id) {
+  const policy = await read(db, id, pollingPolicyKind);
+  if (!policy) return page('Page not found', '', 404);
+  if (policy.archivedAt) {
+    return pollingPolicyDetail(policy, {
+      error: 'Archived polling policies cannot be edited', status: 409,
+    });
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return pollingPolicyDetail(policy, {
+      error: 'Invalid form data', name: policy.name, source: policy.body, status: 400,
+    });
+  }
+  const name = form.get('name');
+  const source = form.get('json');
+  const parsed = await policyFormError(db, source);
+  if (parsed.error) {
+    return pollingPolicyDetail(policy, {
+      error: parsed.error, name: name ?? '', source: typeof source === 'string' ? source : '', status: 400,
+    });
+  }
+  if (typeof name !== 'string' || !name.trim()) {
+    return pollingPolicyDetail(policy, {
+      error: 'Name is required.', name: '', source, status: 400,
+    });
+  }
+  const updated = await update(db, id, name, source, pollingPolicyKind);
+  return redirect('/polling-policies/' + updated.id);
+}
+
+async function submitDefaultPollingPolicy(form, db) {
+  const rawPolicyId = form.get('policyId');
+  const policyId = typeof rawPolicyId === 'string' && rawPolicyId ? rawPolicyId : null;
+  if (policyId && !await getActivePolicy(db, policyId)) {
+    return pollingPolicyListPage(db, { error: 'Polling policy not found', status: 404 });
+  }
+  await setDefaultPolicy(db, policyId);
+  return redirect('/polling-policies');
+}
+
+async function submitDevicePollingPolicy(form, db, id) {
+  const rawPolicyId = form.get('policyId');
+  const policyId = typeof rawPolicyId === 'string' && rawPolicyId ? rawPolicyId : null;
+  const result = await setDevicePolicy(db, id, policyId);
+  if (result.error) return devicesPage(db, result.error, result.status);
+  return redirect('/devices');
 }
 
 async function manageKey(request, db) {
@@ -351,9 +655,10 @@ async function adminKeyApi(request, db) {
 }
 
 async function listDevices(db) {
-  const [{ results: devices }, { results: assignments }] = await Promise.all([
+  const [{ results: devices }, { results: assignments }, { results: policies }, defaultPolicyId] = await Promise.all([
     db.prepare(`SELECT id, name, last_contact AS lastContact,
-      archived_at AS archivedAt, key_revoked_at AS keyRevokedAt
+      archived_at AS archivedAt, key_revoked_at AS keyRevokedAt,
+      polling_policy_id AS pollingPolicyId
       FROM devices ORDER BY name, id`).all(),
     db.prepare(`
       SELECT a.device_id AS deviceId, a.id, a.configuration_id AS configurationId,
@@ -363,9 +668,19 @@ async function listDevices(db) {
       WHERE a.removed_at IS NULL
       ORDER BY a.id
     `).all(),
+    db.prepare(`
+      SELECT id FROM configurations WHERE kind = '${pollingPolicyKind}' AND archived_at IS NULL
+    `).all(),
+    getDefaultPolicyId(db),
   ]);
+  const activePolicyIds = new Set(policies.map(({ id }) => id));
+  const effectivePolicyId = (device) => {
+    const selected = activePolicyIds.has(device.pollingPolicyId) ? device.pollingPolicyId : null;
+    return selected ?? (activePolicyIds.has(defaultPolicyId) ? defaultPolicyId : null);
+  };
   return devices.map((device) => ({
     ...device,
+    effectivePollingPolicyId: effectivePolicyId(device),
     assignments: assignments.filter(({ deviceId }) => deviceId === device.id)
       .map(({ deviceId, ...assignment }) => assignment),
   }));
@@ -387,7 +702,8 @@ async function assignConfiguration(db, deviceId, configurationId) {
   }
   const [device, configuration] = await Promise.all([
     db.prepare('SELECT id FROM devices WHERE id = ? AND archived_at IS NULL').bind(deviceId).first(),
-    db.prepare('SELECT id FROM configurations WHERE id = ? AND archived_at IS NULL').bind(configurationId).first(),
+    db.prepare(`SELECT id FROM configurations WHERE id = ? AND kind = '${configurationKind}'
+      AND archived_at IS NULL`).bind(configurationId).first(),
   ]);
   if (!device || !configuration) {
     return { error: 'Device or configuration not found', status: 404 };
@@ -459,7 +775,8 @@ async function deviceAdministrationApi(request, db, pathname) {
 async function deviceActionApi(request, db, id, action) {
   if (!await validAdminKey(request, db)) return unauthorized();
   const deviceColumns = `id, name, last_contact AS lastContact,
-    archived_at AS archivedAt, key_revoked_at AS keyRevokedAt`;
+    archived_at AS archivedAt, key_revoked_at AS keyRevokedAt,
+    polling_policy_id AS pollingPolicyId`;
   if (action === 'archive') {
     if (request.method !== 'POST') {
       return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
@@ -494,13 +811,27 @@ async function deviceActionApi(request, db, id, action) {
   return json({ error: 'Method not allowed' }, 405, { Allow: 'POST, DELETE' });
 }
 
+async function devicePollingPolicyApi(request, db, id) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method !== 'PUT') {
+    return json({ error: 'Method not allowed' }, 405, { Allow: 'PUT' });
+  }
+  const parsed = await parsePolicyIdRequest(request);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status);
+  const result = await setDevicePolicy(db, id, parsed.policyId);
+  return result.error
+    ? json({ error: result.error }, result.status)
+    : json(result);
+}
+
 async function authenticateAndTouchDevice(request, db) {
   const key = bearerKey(request);
   if (!key) return null;
   const now = new Date().toISOString();
   return db.prepare(`
     UPDATE devices SET last_contact = MAX(COALESCE(last_contact, ?1), ?1)
-    WHERE key_digest = ?2 AND archived_at IS NULL AND key_revoked_at IS NULL RETURNING id
+    WHERE key_digest = ?2 AND archived_at IS NULL AND key_revoked_at IS NULL
+    RETURNING id, polling_policy_id AS pollingPolicyId
   `).bind(now, await digest(key)).first();
 }
 
@@ -518,7 +849,14 @@ async function deviceAssignmentsApi(request, db) {
   `).bind(device.id).all();
   const assignments = results.map(({ assignmentId, ...configuration }) =>
     '{"id":' + JSON.stringify(assignmentId) + ',"configuration":' + configurationJson(configuration) + '}');
-  const payload = '[' + assignments.join(',') + ']';
+  const policy = await getActivePolicy(db, device.pollingPolicyId)
+    ?? await getActivePolicy(db, await getDefaultPolicyId(db));
+  const policyJson = policy
+    ? '{"id":' + JSON.stringify(policy.id) + ',"name":' + JSON.stringify(policy.name)
+      + ',"version":' + policy.version + ',"updatedAt":' + JSON.stringify(policy.updatedAt)
+      + ',"json":' + policy.body + '}'
+    : 'null';
+  const payload = '{"assignments":[' + assignments.join(',') + '],"pollingPolicy":' + policyJson + '}';
   const etag = '"' + await digest(payload) + '"';
   const ifNoneMatch = request.headers.get('if-none-match');
   if (ifNoneMatch?.split(',').some((value) => value.trim() === etag)) {
@@ -691,9 +1029,11 @@ function formatFailureHistory(failure) {
 }
 
 async function devicesPage(db, error = '', status = 200) {
-  const [devices, configurations, { results: assignments }] = await Promise.all([
+  const [devices, configurations, policies, defaultPolicyId, { results: assignments }] = await Promise.all([
     listDevices(db),
     list(db),
+    list(db, pollingPolicyKind),
+    getDefaultPolicyId(db),
     db.prepare(`
       SELECT a.device_id AS deviceId, a.id AS assignmentId, c.id, c.name, c.version AS desiredVersion,
         a.applied_version AS appliedVersion, a.applied_at AS appliedAt
@@ -703,6 +1043,13 @@ async function devicesPage(db, error = '', status = 200) {
     `).all(),
   ]);
   const failures = await listFailures(db);
+  const policyById = new Map(policies.map((policy) => [policy.id, policy]));
+  const activePolicies = policies.filter((policy) => !policy.archivedAt);
+  const defaultPolicy = defaultPolicyId ? policyById.get(defaultPolicyId) : null;
+  const policyLabel = (id) => {
+    const policy = policyById.get(id);
+    return policy ? `${policy.name} (version ${policy.version})` : 'None';
+  };
   const assignedByDevice = groupBy(assignments, (assignment) => assignment.deviceId);
   const activeByAssignment = groupBy(
     failures.filter((failure) => !failure.clearedAt),
@@ -734,10 +1081,25 @@ async function devicesPage(db, error = '', status = 200) {
     const options = configurations.filter(({ id, archivedAt }) => !archivedAt && !assignedIds.has(id))
       .map(({ id, name }) => `<option value="${escape(id)}">${escape(name)}</option>`).join('');
     const keyStatus = device.keyRevokedAt ? 'Revoked' : 'Active';
+    const selectedPolicy = device.pollingPolicyId
+      ? policyLabel(device.pollingPolicyId)
+      : `Default (${defaultPolicy?.name ?? 'None'})`;
+    const effectivePolicy = device.effectivePollingPolicyId
+      ? policyLabel(device.effectivePollingPolicyId) : 'None';
+    const policyOptions = activePolicies.map((policy) =>
+      `<option value="${escape(policy.id)}"${policy.id === device.pollingPolicyId ? ' selected' : ''}>${escape(policyLabel(policy.id))}</option>`).join('');
     return `
     <section>
       <h2>${escape(device.name)}</h2>
       <p>Last Contact: ${contact(device)} · Key: ${keyStatus}</p>
+      <p>Polling policy: ${escape(selectedPolicy)} · Effective: ${escape(effectivePolicy)}</p>
+      <form method="post" action="/devices/${escape(device.id)}/polling-policy">
+        <label>Polling policy <select name="policyId">
+          <option value=""${device.pollingPolicyId ? '' : ' selected'}>Use default (${escape(defaultPolicy?.name ?? 'None')})</option>
+          ${policyOptions}
+        </select></label>
+        <button>Set polling policy</button>
+      </form>
       ${assignedList(device, true)}
       ${options ? `
         <form method="post" action="/assignments">
@@ -831,6 +1193,11 @@ async function archiveDevice(db, id) {
 async function route(request, db) {
   const { pathname, origin } = new URL(request.url);
   if (pathname === '/api/admin-key') return adminKeyApi(request, db);
+  if (pathname === '/api/polling-policies/default') return defaultPollingPolicyApi(request, db);
+  const pollingPolicyArchive = pathname.match(/^\/api\/polling-policies\/([\w-]+)\/archive$/);
+  if (pollingPolicyArchive) return archivePollingPolicyApi(request, db, pollingPolicyArchive[1]);
+  const pollingPolicyEndpoint = pathname.match(/^\/api\/polling-policies(?:\/([\w-]+))?$/);
+  if (pollingPolicyEndpoint) return pollingPoliciesApi(request, db, pollingPolicyEndpoint[1]);
   const configurationArchive = pathname.match(/^\/api\/configurations\/([\w-]+)\/archive$/);
   if (configurationArchive) return archiveConfigurationApi(request, db, configurationArchive[1]);
   const endpoint = pathname.match(/^\/api\/configurations(?:\/([\w-]+))?$/);
@@ -848,6 +1215,8 @@ async function route(request, db) {
   if (assignmentEndpoint) return assignmentApi(request, db, assignmentEndpoint[1]);
   const deviceAction = pathname.match(/^\/api\/devices\/([\w-]+)\/(archive|key)$/);
   if (deviceAction) return deviceActionApi(request, db, deviceAction[1], deviceAction[2]);
+  const devicePolicy = pathname.match(/^\/api\/devices\/([\w-]+)\/polling-policy$/);
+  if (devicePolicy) return devicePollingPolicyApi(request, db, devicePolicy[1]);
   // Sites' owner-private policy admits only the owner as a signed-in visitor.
   if (!request.headers.get('oai-authenticated-user-id')) {
     if (request.method === 'GET' && pathname === '/') {
@@ -891,6 +1260,46 @@ async function route(request, db) {
   if (deviceArchive && request.method === 'POST') {
     const archived = await archiveDevice(db, deviceArchive[1]);
     return archived ? redirect('/devices') : devicesPage(db, 'Device not found', 404);
+  }
+  const devicePolicyForm = pathname.match(/^\/devices\/([\w-]+)\/polling-policy$/);
+  if (devicePolicyForm && request.method === 'POST') {
+    let form;
+    try {
+      form = await request.formData();
+    } catch {
+      return devicesPage(db, 'Invalid form data', 400);
+    }
+    return submitDevicePollingPolicy(form, db, devicePolicyForm[1]);
+  }
+  if (pathname === '/polling-policies' && request.method === 'GET') {
+    return pollingPolicyListPage(db);
+  }
+  if (pathname === '/polling-policies' && request.method === 'POST') {
+    return submitPollingPolicy(request, db);
+  }
+  if (pathname === '/polling-policies/default' && request.method === 'POST') {
+    let form;
+    try {
+      form = await request.formData();
+    } catch {
+      return pollingPolicyListPage(db, { error: 'Invalid form data', status: 400 });
+    }
+    return submitDefaultPollingPolicy(form, db);
+  }
+  const pollingPolicyArchiveForm = pathname.match(/^\/polling-policies\/([\w-]+)\/archive$/);
+  if (pollingPolicyArchiveForm && request.method === 'POST') {
+    const archived = await archivePollingPolicy(db, pollingPolicyArchiveForm[1]);
+    return archived
+      ? redirect('/polling-policies/' + archived.id)
+      : page('Page not found', '', 404);
+  }
+  const policyPath = pathname.match(/^\/polling-policies\/([\w-]+)$/);
+  if (policyPath && request.method === 'GET') {
+    const policy = await read(db, policyPath[1], pollingPolicyKind);
+    if (policy) return pollingPolicyDetail(policy);
+  }
+  if (policyPath && request.method === 'POST') {
+    return submitPollingPolicyUpdate(request, db, policyPath[1]);
   }
   if (pathname === '/admin-key' && ['GET', 'POST'].includes(request.method)) return manageKey(request, db);
   if (pathname === '/configurations' && request.method === 'POST') return submitConfiguration(request, db);

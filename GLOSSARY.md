@@ -27,3 +27,6 @@ The most recent time Config Relay received a request authenticated as a given **
 
 **Polling Policy**:
 The schedule that determines how often a **Device** checks Config Relay for updates in the background. A default policy applies unless the Device has its own policy.
+
+**Polling Window**:
+A daily local-time interval inside a **Polling Policy** that uses its own interval. It includes its start time and excludes its end time, and may cross midnight.
