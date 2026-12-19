@@ -1,10 +1,21 @@
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const columns = 'id, name, version, updated_at AS updatedAt';
-const failureColumns = `f.id, f.assignment_id AS assignmentId,
-  f.configuration_version AS version, f.code, f.message,
-  f.first_at AS firstAt, f.last_at AS lastAt,
-  f.attempt_count AS count, f.cleared_at AS clearedAt`;
+const failureColumns = (prefix = '') => `${prefix}id, ${prefix}assignment_id AS assignmentId,
+  ${prefix}configuration_version AS version, ${prefix}code, ${prefix}message,
+  ${prefix}first_at AS firstAt, ${prefix}last_at AS lastAt,
+  ${prefix}attempt_count AS count, ${prefix}cleared_at AS clearedAt`;
 const failureRetentionMs = 30 * 24 * 60 * 60 * 1000;
+
+function groupBy(items, key) {
+  const groups = new Map();
+  for (const item of items) {
+    const value = key(item);
+    if (!groups.has(value)) groups.set(value, []);
+    groups.get(value).push(item);
+  }
+  return groups;
+}
+
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]
 ));
@@ -387,15 +398,21 @@ async function purgeExpiredFailures(db, now) {
   const cutoff = new Date(Date.parse(now) - failureRetentionMs).toISOString();
   await db.prepare(`
     DELETE FROM failure_attempts
-    WHERE failure_id IN (SELECT id FROM application_failures WHERE last_at < ?)
+    WHERE failure_id IN (
+      SELECT id FROM application_failures
+      WHERE cleared_at IS NOT NULL AND last_at < ?
+    )
   `).bind(cutoff).run();
-  await db.prepare('DELETE FROM application_failures WHERE last_at < ?').bind(cutoff).run();
+  await db.prepare(`
+    DELETE FROM application_failures
+    WHERE cleared_at IS NOT NULL AND last_at < ?
+  `).bind(cutoff).run();
 }
 
 async function listFailures(db) {
   await purgeExpiredFailures(db, new Date().toISOString());
   const { results } = await db.prepare(`
-    SELECT ${failureColumns}, a.device_id AS deviceId, d.name AS deviceName,
+    SELECT ${failureColumns('f.')}, a.device_id AS deviceId, d.name AS deviceName,
       c.id AS configurationId, c.name AS configurationName
     FROM application_failures f
     JOIN assignments a ON a.id = f.assignment_id
@@ -414,47 +431,61 @@ function shortDiagnostic(value, maxLength, pattern) {
   return trimmed;
 }
 
-async function reportFailureApi(request, db, assignmentId) {
+function failurePayload(payload) {
+  const code = shortDiagnostic(payload?.code, 64, /^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+  if (!code) return { error: 'Expected a short diagnostic code' };
+  const message = shortDiagnostic(payload?.message, 200);
+  if (!message) return { error: 'Expected a short diagnostic message' };
+  const attemptId = shortDiagnostic(payload?.attemptId, 128);
+  if (!attemptId) return { error: 'Expected an attemptId' };
+  return { code, message, attemptId };
+}
+
+async function deviceReportContext(request, db, assignmentId) {
   const device = await authenticateAndTouchDevice(request, db);
-  if (!device) return unauthorized();
+  if (!device) return { response: unauthorized() };
   if (request.method !== 'POST') {
-    return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
+    return { response: json({ error: 'Method not allowed' }, 405, { Allow: 'POST' }) };
   }
   let payload;
   try {
     payload = await request.json();
   } catch {
-    return json({ error: 'Invalid JSON' }, 400);
+    return { response: json({ error: 'Invalid JSON' }, 400) };
   }
   const version = payload?.version;
   if (!Number.isInteger(version) || version < 1) {
-    return json({ error: 'Expected a positive integer version' }, 400);
+    return { response: json({ error: 'Expected a positive integer version' }, 400) };
   }
-  const code = shortDiagnostic(payload?.code, 64, /^[A-Za-z0-9][A-Za-z0-9._-]*$/);
-  if (!code) return json({ error: 'Expected a short diagnostic code' }, 400);
-  const message = shortDiagnostic(payload?.message, 200);
-  if (!message) return json({ error: 'Expected a short diagnostic message' }, 400);
-  const attemptId = shortDiagnostic(payload?.attemptId, 128);
-  if (!attemptId) return json({ error: 'Expected an attemptId' }, 400);
   const assignment = await db.prepare(`
     SELECT c.version AS desiredVersion
     FROM assignments a JOIN configurations c ON c.id = a.configuration_id
     WHERE a.id = ? AND a.device_id = ?
   `).bind(assignmentId, device.id).first();
-  if (!assignment) return json({ error: 'Assignment not found' }, 404);
+  if (!assignment) return { response: json({ error: 'Assignment not found' }, 404) };
   if (version > assignment.desiredVersion) {
-    return json({ error: 'Version exceeds the current configuration version' }, 400);
+    return { response: json({ error: 'Version exceeds the current configuration version' }, 400) };
   }
+  return { device, payload, version };
+}
+
+async function reportFailureApi(request, db, assignmentId) {
+  const context = await deviceReportContext(request, db, assignmentId);
+  if (context.response) return context.response;
+  const { payload, version } = context;
+  const parsed = failurePayload(payload);
+  if (parsed.error) return json({ error: parsed.error }, 400);
+  const { code, message, attemptId } = parsed;
   const now = new Date().toISOString();
   await purgeExpiredFailures(db, now);
   const prior = await db.prepare(`
-    SELECT ${failureColumns}
+    SELECT ${failureColumns('f.')}
     FROM failure_attempts t JOIN application_failures f ON f.id = t.failure_id
-    WHERE t.attempt_id = ?
-  `).bind(attemptId).first();
+    WHERE t.assignment_id = ? AND t.attempt_id = ?
+  `).bind(assignmentId, attemptId).first();
   if (prior) {
-    if (prior.assignmentId !== assignmentId) {
-      return json({ error: 'attemptId already used for another assignment' }, 409);
+    if (prior.version !== version || prior.code !== code || prior.message !== message) {
+      return json({ error: 'attemptId already used for a different failure report' }, 409);
     }
     return json(prior);
   }
@@ -466,16 +497,17 @@ async function reportFailureApi(request, db, assignmentId) {
   const failure = existing
     ? await db.prepare(`
       UPDATE application_failures SET last_at = ?, attempt_count = attempt_count + 1
-      WHERE id = ? RETURNING ${failureColumns.replaceAll('f.', '')}
+      WHERE id = ? RETURNING ${failureColumns()}
     `).bind(now, existing.id).first()
     : await db.prepare(`
       INSERT INTO application_failures
         (id, assignment_id, configuration_version, code, message, first_at, last_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-      RETURNING ${failureColumns.replaceAll('f.', '')}
+      RETURNING ${failureColumns()}
     `).bind(crypto.randomUUID(), assignmentId, version, code, message, now, now).first();
-  await db.prepare('INSERT INTO failure_attempts (attempt_id, failure_id) VALUES (?, ?)')
-    .bind(attemptId, failure.id).run();
+  await db.prepare(`
+    INSERT INTO failure_attempts (assignment_id, attempt_id, failure_id) VALUES (?, ?, ?)
+  `).bind(assignmentId, attemptId, failure.id).run();
   return json(failure);
 }
 
@@ -488,30 +520,9 @@ async function failuresApi(request, db) {
 }
 
 async function reportAppliedApi(request, db, assignmentId) {
-  const device = await authenticateAndTouchDevice(request, db);
-  if (!device) return unauthorized();
-  if (request.method !== 'POST') {
-    return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
-  }
-  let payload;
-  try {
-    payload = await request.json();
-  } catch {
-    return json({ error: 'Invalid JSON' }, 400);
-  }
-  const version = payload?.version;
-  if (!Number.isInteger(version) || version < 1) {
-    return json({ error: 'Expected a positive integer version' }, 400);
-  }
-  const assignment = await db.prepare(`
-    SELECT c.version AS desiredVersion
-    FROM assignments a JOIN configurations c ON c.id = a.configuration_id
-    WHERE a.id = ? AND a.device_id = ?
-  `).bind(assignmentId, device.id).first();
-  if (!assignment) return json({ error: 'Assignment not found' }, 404);
-  if (version > assignment.desiredVersion) {
-    return json({ error: 'Version exceeds the current configuration version' }, 400);
-  }
+  const context = await deviceReportContext(request, db, assignmentId);
+  if (context.response) return context.response;
+  const { version } = context;
   const now = new Date().toISOString();
   await db.prepare(`
     UPDATE assignments SET applied_version = ?, applied_at = ?
@@ -528,17 +539,20 @@ async function reportAppliedApi(request, db, assignmentId) {
   return json({ id: assignmentId, ...state });
 }
 
-function formatFailure(failure, includeTarget = false) {
-  const target = includeTarget
-    ? `${escape(failure.deviceName)} · <a href="/configurations/${escape(failure.configurationId)}">${escape(failure.configurationName)}</a> · `
-    : '';
+function formatFailureDetails(failure) {
   const cleared = failure.clearedAt
     ? ` · Cleared <time datetime="${escape(failure.clearedAt)}">${escape(failure.clearedAt)}</time>`
     : '';
-  return `${target}<code>${escape(failure.code)}</code> ${escape(failure.message)}
+  return `<code>${escape(failure.code)}</code> ${escape(failure.message)}
     (version ${failure.version}, ${failure.count} attempt${failure.count === 1 ? '' : 's'},
     first <time datetime="${escape(failure.firstAt)}">${escape(failure.firstAt)}</time>,
     last <time datetime="${escape(failure.lastAt)}">${escape(failure.lastAt)}</time>${cleared})`;
+}
+
+function formatFailureHistory(failure) {
+  return `${escape(failure.deviceName)} ·
+    <a href="/configurations/${escape(failure.configurationId)}">${escape(failure.configurationName)}</a> ·
+    ${formatFailureDetails(failure)}`;
 }
 
 async function devicesPage(db, error = '', status = 200) {
@@ -553,17 +567,11 @@ async function devicesPage(db, error = '', status = 200) {
     `).all(),
   ]);
   const failures = await listFailures(db);
-  const assignedByDevice = new Map();
-  for (const assignment of assignments) {
-    if (!assignedByDevice.has(assignment.deviceId)) assignedByDevice.set(assignment.deviceId, []);
-    assignedByDevice.get(assignment.deviceId).push(assignment);
-  }
-  const activeByAssignment = new Map();
-  for (const failure of failures) {
-    if (failure.clearedAt) continue;
-    if (!activeByAssignment.has(failure.assignmentId)) activeByAssignment.set(failure.assignmentId, []);
-    activeByAssignment.get(failure.assignmentId).push(failure);
-  }
+  const assignedByDevice = groupBy(assignments, (assignment) => assignment.deviceId);
+  const activeByAssignment = groupBy(
+    failures.filter((failure) => !failure.clearedAt),
+    (failure) => failure.assignmentId,
+  );
   const items = devices.map((device) => {
     const assigned = assignedByDevice.get(device.id) ?? [];
     const assignedIds = new Set(assigned.map(({ id }) => id));
@@ -572,7 +580,7 @@ async function devicesPage(db, error = '', status = 200) {
         ? 'Not applied yet'
         : `Applied version ${appliedVersion} at <time datetime="${escape(appliedAt)}">${escape(appliedAt)}</time>`;
       const current = (activeByAssignment.get(assignmentId) ?? [])
-        .map((failure) => `<br>Current failure: ${formatFailure(failure)}`).join('');
+        .map((failure) => `<br>Current failure: ${formatFailureDetails(failure)}`).join('');
       return `<li><a href="/configurations/${escape(id)}">${escape(name)}</a><br>Desired version ${desiredVersion} · ${applied}${current}</li>`;
     }).join('');
     const options = configurations.filter(({ id }) => !assignedIds.has(id)).map(({ id, name }) =>
@@ -593,7 +601,7 @@ async function devicesPage(db, error = '', status = 200) {
     </section>`;
   }).join('');
   const history = failures.map((failure) =>
-    `<li>${formatFailure(failure, true)}</li>`).join('');
+    `<li>${formatFailureHistory(failure)}</li>`).join('');
   return page('Devices', `
     ${error ? `<p role="alert">${escape(error)}</p>` : ''}
     ${items || '<p>No devices registered.</p>'}

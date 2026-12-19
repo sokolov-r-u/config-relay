@@ -11,8 +11,10 @@ CREATE TABLE application_failures (
 );
 --> statement-breakpoint
 CREATE TABLE failure_attempts (
-  attempt_id TEXT PRIMARY KEY NOT NULL,
-  failure_id TEXT NOT NULL REFERENCES application_failures(id)
+  assignment_id TEXT NOT NULL REFERENCES assignments(id),
+  attempt_id TEXT NOT NULL,
+  failure_id TEXT NOT NULL REFERENCES application_failures(id),
+  PRIMARY KEY (assignment_id, attempt_id)
 );
 --> statement-breakpoint
 CREATE INDEX application_failures_assignment_idx ON application_failures (assignment_id, cleared_at);

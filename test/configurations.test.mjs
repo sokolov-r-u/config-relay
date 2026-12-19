@@ -501,6 +501,9 @@ test('Device reports failures, equivalent attempts group and replaying one attem
   assert.equal(replay.id, group.id);
   assert.equal(replay.count, 2);
   assert.equal(replay.lastAt, second.lastAt);
+  assert.equal((await reportFailure({
+    ...valid, code: 'timeout', message: 'Different payload',
+  })).status, 409);
 
   const other = await (await reportFailure({
     version: 1, code: 'timeout', message: 'Local script timed out', attemptId: 'attempt-3',
@@ -526,6 +529,15 @@ test('Device reports failures, equivalent attempts group and replaying one attem
   assert.match(page, /2 attempts/);
   assert.match(page, /<code>timeout<\/code> Local script timed out/);
   assert.doesNotMatch(page, /super-secret-token|full script output/);
+
+  const laptop = await (await request('/api/devices', { key, body: '{"name":"Laptop"}' })).json();
+  await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: laptop.id, configurationId: config.id }),
+  });
+  const laptopAssignment = (await (await request('/api/device/assignments', { key: laptop.key })).json())[0].id;
+  assert.equal((await request('/api/device/assignments/' + laptopAssignment + '/failed', {
+    key: laptop.key, body: JSON.stringify(valid),
+  })).status, 200);
 });
 
 test('successful retry clears the current failure and keeps history while late success does not clear newer failures', async () => {
@@ -563,22 +575,38 @@ test('successful retry clears the current failure and keeps history while late s
   assert.equal(failures.filter(({ version }) => version === 2).length, 2);
   page = await (await request('/devices', { owner: true })).text();
   assert.match(page, /Current failure:[\s\S]*Bad v2/);
+
+  assert.equal((await reportApplied(2)).status, 200);
+  failures = await (await request('/api/failures', { key })).json();
+  assert.ok(failures.find(({ id }) => id === recurring.id).clearedAt);
+  page = await (await request('/devices', { owner: true })).text();
+  assert.doesNotMatch(page, /Current failure:/);
 });
 
-test('application failure history is retained for 30 days and expired attempts are removed', async () => {
+test('application failure history expires after 30 days while active failures stay visible', async () => {
   const request = setup();
-  const { key, reportFailure } = await setupFailureFixture(request);
+  const { key, reportFailure, reportApplied } = await setupFailureFixture(request);
   const old = await (await reportFailure({
-    version: 1, code: 'old_error', message: 'Expired failure', attemptId: 'old-attempt',
+    version: 1, code: 'old_error', message: 'Old active failure', attemptId: 'old-attempt',
   })).json();
   const thirtyOneDaysAgo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
   request.sqlite.prepare('UPDATE application_failures SET first_at = ?, last_at = ? WHERE id = ?')
     .run(thirtyOneDaysAgo, thirtyOneDaysAgo, old.id);
 
-  assert.deepEqual(await (await request('/api/failures', { key })).json(), []);
-  assert.equal(request.sqlite.prepare('SELECT COUNT(*) AS count FROM failure_attempts').get().count, 0);
+  let failures = await (await request('/api/failures', { key })).json();
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].id, old.id);
+  assert.equal(request.sqlite.prepare('SELECT COUNT(*) AS count FROM failure_attempts').get().count, 1);
   let page = await (await request('/devices', { owner: true })).text();
-  assert.doesNotMatch(page, /Expired failure/);
+  assert.match(page, /Old active failure/);
+
+  request.sqlite.prepare('UPDATE application_failures SET cleared_at = ? WHERE id = ?')
+    .run(thirtyOneDaysAgo, old.id);
+  failures = await (await request('/api/failures', { key })).json();
+  assert.deepEqual(failures, []);
+  assert.equal(request.sqlite.prepare('SELECT COUNT(*) AS count FROM failure_attempts').get().count, 0);
+  page = await (await request('/devices', { owner: true })).text();
+  assert.doesNotMatch(page, /Old active failure/);
 
   const recent = await (await reportFailure({
     version: 1, code: 'recent_error', message: 'Recent failure', attemptId: 'recent-attempt',
@@ -586,9 +614,11 @@ test('application failure history is retained for 30 days and expired attempts a
   const twentyNineDaysAgo = new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString();
   request.sqlite.prepare('UPDATE application_failures SET first_at = ?, last_at = ? WHERE id = ?')
     .run(twentyNineDaysAgo, twentyNineDaysAgo, recent.id);
-  const failures = await (await request('/api/failures', { key })).json();
+  await reportApplied(1);
+  failures = await (await request('/api/failures', { key })).json();
   assert.equal(failures.length, 1);
   assert.equal(failures[0].id, recent.id);
+  assert.ok(failures[0].clearedAt);
   page = await (await request('/devices', { owner: true })).text();
   assert.match(page, /Recent failure/);
 });
