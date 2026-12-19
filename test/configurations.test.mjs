@@ -11,6 +11,7 @@ function setup() {
   sqlite.exec(readFileSync(new URL('../drizzle/0002_applied_state.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0003_application_failures.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0004_archive_and_revocation.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../drizzle/0005_polling_policies.sql', import.meta.url), 'utf8'));
   const env = {
     DB: {
       prepare(sql) {
@@ -147,7 +148,9 @@ test('owner assigns one configuration to multiple devices and device keys isolat
   assert.equal(delivered.status, 200);
   const raw = await delivered.text();
   assert.match(raw, /"json":9007199254740993/);
-  const assignments = JSON.parse(raw);
+  const deliveredBody = JSON.parse(raw);
+  assert.equal(deliveredBody.pollingPolicy, null);
+  const { assignments } = deliveredBody;
   assert.deepEqual(assignments.map(({ id, configuration }) => [id, configuration.id, configuration.version]), [
     [firstAssignment.id, config.id, 1],
   ]);
@@ -163,7 +166,7 @@ test('owner assigns one configuration to multiple devices and device keys isolat
   assert.equal(new Date(contacted.lastContact).toISOString(), contacted.lastContact);
   assert.equal(devices.find(({ id }) => id === second.id).lastContact, null);
   assert.ok(devices.every((device) => !Object.hasOwn(device, 'key')));
-  const secondDelivery = await (await request(delivery, { key: second.key })).json();
+  const secondDelivery = (await (await request(delivery, { key: second.key })).json()).assignments;
   assert.ok(secondDelivery.some(({ id }) => id === secondAssignment.id));
   assert.ok(secondDelivery.every(({ id }) => id !== firstAssignment.id));
 });
@@ -197,7 +200,7 @@ test('owner registers and assigns through forms, then sees Last Contact without 
   const deviceId = devices.match(/name="deviceId" value="([^"]+)"/)[1];
   const assignment = await request('/assignments', { owner: true, form: { deviceId, configurationId } });
   assert.equal(assignment.status, 303);
-  const delivered = await (await request('/api/device/assignments', { key })).json();
+  const delivered = (await (await request('/api/device/assignments', { key })).json()).assignments;
   assert.deepEqual(delivered.map(({ configuration }) => configuration.json), [{ enabled: true }]);
   const refreshed = await (await request(assignment.headers.get('location'), { owner: true })).text();
   assert.match(refreshed, /Last Contact: <time datetime="\d{4}-/);
@@ -340,7 +343,7 @@ test('Device reports Applied State and owner sees desired Configuration Version 
   })).json();
   await assign(router.id, config.id);
   await assign(laptop.id, extra.id);
-  const delivered = await (await request('/api/device/assignments', { key: router.key })).json();
+  const delivered = (await (await request('/api/device/assignments', { key: router.key })).json()).assignments;
   const assignmentId = delivered[0].id;
 
   const before = (await (await request('/api/devices', { key })).json()).find(({ id }) => id === router.id);
@@ -406,7 +409,7 @@ test('owner sees desired Configuration Version and Applied State on the Devices 
     key, body: '{"name":"Settings","json":{"enabled":true}}',
   })).json();
   await request('/api/assignments', { key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }) });
-  const assignmentId = (await (await request('/api/device/assignments', { key: device.key })).json())[0].id;
+  const assignmentId = (await (await request('/api/device/assignments', { key: device.key })).json()).assignments[0].id;
 
   const before = await (await request('/devices', { owner: true })).text();
   assert.match(before, /Desired version 1 · Not applied yet/);
@@ -433,7 +436,7 @@ async function setupFailureFixture(request) {
   await request('/api/assignments', {
     key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
   });
-  const assignmentId = (await (await request('/api/device/assignments', { key: device.key })).json())[0].id;
+  const assignmentId = (await (await request('/api/device/assignments', { key: device.key })).json()).assignments[0].id;
   const reportFailure = (body, deviceKey = device.key) => request(
     '/api/device/assignments/' + assignmentId + '/failed',
     { key: deviceKey, body: typeof body === 'string' ? body : JSON.stringify(body) },
@@ -535,7 +538,7 @@ test('Device reports failures, equivalent attempts group and replaying one attem
   await request('/api/assignments', {
     key, body: JSON.stringify({ deviceId: laptop.id, configurationId: config.id }),
   });
-  const laptopAssignment = (await (await request('/api/device/assignments', { key: laptop.key })).json())[0].id;
+  const laptopAssignment = (await (await request('/api/device/assignments', { key: laptop.key })).json()).assignments[0].id;
   assert.equal((await request('/api/device/assignments/' + laptopAssignment + '/failed', {
     key: laptop.key, body: JSON.stringify(valid),
   })).status, 200);
@@ -655,7 +658,9 @@ test('removing an Assignment stops delivery, preserves records and allows reassi
   const removed = await request('/api/assignments/' + assignment.id, { key, method: 'DELETE' });
   assert.equal(removed.status, 204);
   assert.equal(await removed.text(), '');
-  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), []);
+  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), {
+    assignments: [], pollingPolicy: null,
+  });
   const failures = await (await request('/api/failures', { key })).json();
   assert.ok(failures.some(({ assignmentId, clearedAt }) => (
     assignmentId === assignment.id && clearedAt
@@ -680,7 +685,7 @@ test('removing an Assignment stops delivery, preserves records and allows reassi
   assert.equal((await reassigned.json()).id, assignment.id);
   const redelivered = await request('/api/device/assignments', { key: device.key });
   assert.equal(redelivered.status, 200);
-  assert.equal((await redelivered.json()).length, 1);
+  assert.equal((await redelivered.json()).assignments.length, 1);
   const reassignedDevices = await (await request('/api/devices', { key })).json();
   const reassignedAssignment = reassignedDevices.find(({ id }) => id === device.id).assignments[0];
   assert.equal(reassignedAssignment.appliedVersion, null);
@@ -692,7 +697,9 @@ test('removing an Assignment stops delivery, preserves records and allows reassi
     owner: true, form: {},
   });
   assert.equal(removedInUi.status, 303);
-  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), []);
+  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), {
+    assignments: [], pollingPolicy: null,
+  });
 });
 
 test('archiving a Configuration removes it from delivery and preserves application records', async () => {
@@ -708,7 +715,7 @@ test('archiving a Configuration removes it from delivery and preserves applicati
     key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
   })).json();
   const delivered = await request('/api/device/assignments', { key: device.key });
-  assert.equal((await delivered.json()).length, 1);
+  assert.equal((await delivered.json()).assignments.length, 1);
   await request('/api/device/assignments/' + assignment.id + '/applied', {
     key: device.key, body: '{"version":1}',
   });
@@ -735,7 +742,9 @@ test('archiving a Configuration removes it from delivery and preserves applicati
   assert.equal((await request('/api/assignments', {
     key, body: JSON.stringify({ deviceId: other.id, configurationId: config.id }),
   })).status, 404);
-  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), []);
+  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), {
+    assignments: [], pollingPolicy: null,
+  });
   const failures = await (await request('/api/failures', { key })).json();
   assert.ok(failures.some(({ configurationId, deviceName }) => (
     configurationId === config.id && deviceName === 'Router'
@@ -802,7 +811,7 @@ test('owner replaces and revokes Device keys while preserving identity, Assignme
   assert.equal((await request('/api/device/assignments', { key: device.key })).status, 401);
   const afterReplace = await request('/api/device/assignments', { key: replacement.key });
   assert.equal(afterReplace.status, 200);
-  assert.equal((await afterReplace.json()).length, 1);
+  assert.equal((await afterReplace.json()).assignments.length, 1);
   const after = (await (await request('/api/devices', { key })).json())
     .find(({ id }) => id === device.id);
   assert.equal(after.name, before.name);
@@ -914,6 +923,398 @@ test('archiving a Device revokes its key, removes it from assignment and preserv
   const after = await (await request('/devices', { owner: true })).text();
   assert.match(after, /Archived devices[\s\S]*Second/);
   assert.equal((await request('/api/device/assignments', { key: second.key })).status, 401);
+});
+
+test('owner stores versioned Polling Policies separately and rejects invalid schedules', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const policies = '/api/polling-policies';
+  const validPolicy = {
+    baseIntervalMinutes: 60,
+    windows: [
+      { start: '22:00', end: '07:00', intervalMinutes: 240 },
+      { start: '12:00', end: '13:00', intervalMinutes: 15 },
+    ],
+  };
+  assert.equal((await request(policies)).status, 401);
+  const device = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Mac' }),
+  })).json();
+  assert.equal((await request(policies, { key: device.key })).status, 401);
+  assert.equal((await request('/api/polling-policies/default', {
+    key: device.key, method: 'PUT', body: '{"policyId":null}',
+  })).status, 401);
+
+  const created = await request(policies, {
+    key, body: JSON.stringify({ name: 'Quiet hours', json: validPolicy }),
+  });
+  assert.equal(created.status, 201);
+  const policy = await created.json();
+  const location = created.headers.get('location');
+  assert.equal(location, policies + '/' + policy.id);
+  assert.deepEqual(policy, {
+    id: policy.id, name: 'Quiet hours', version: 1, updatedAt: policy.updatedAt,
+    archivedAt: null, json: validPolicy,
+  });
+  assert.equal((await request(location, { key })).status, 200);
+  assert.deepEqual(await (await request(policies, { key })).json(), [{
+    id: policy.id, name: 'Quiet hours', version: 1, updatedAt: policy.updatedAt, archivedAt: null,
+  }]);
+
+  const minimal = await request(policies, {
+    key, body: JSON.stringify({ name: 'Default', json: { baseIntervalMinutes: 1 } }),
+  });
+  assert.equal(minimal.status, 201);
+  assert.deepEqual((await minimal.json()).json, { baseIntervalMinutes: 1 });
+
+  for (const body of [
+    '{',
+    JSON.stringify({ json: validPolicy }),
+    JSON.stringify({ name: '', json: validPolicy }),
+    JSON.stringify({ name: 'Bad', json: [] }),
+    JSON.stringify({ name: 'Bad', json: { baseIntervalMinutes: 0 } }),
+    JSON.stringify({ name: 'Bad', json: { baseIntervalMinutes: 1.5 } }),
+    JSON.stringify({ name: 'Bad', json: { baseIntervalMinutes: '60' } }),
+    JSON.stringify({ name: 'Bad', json: { baseIntervalMinutes: 60, windows: null } }),
+    JSON.stringify({ name: 'Bad', json: { baseIntervalMinutes: 60, windows: 'none' } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [{ start: '22:00', end: '07:00' }],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [{ start: '24:00', end: '07:00', intervalMinutes: 1 }],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [{ start: '7:00', end: '08:00', intervalMinutes: 1 }],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [{ start: '07:00', end: '07:00', intervalMinutes: 1 }],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [{ start: '07:00', end: '08:00', intervalMinutes: 0 }],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [
+        { start: '12:00', end: '13:00', intervalMinutes: 15 },
+        { start: '12:30', end: '14:00', intervalMinutes: 15 },
+      ],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [
+        { start: '22:00', end: '03:00', intervalMinutes: 15 },
+        { start: '02:00', end: '04:00', intervalMinutes: 15 },
+      ],
+    } }),
+    JSON.stringify({ name: 'Bad', json: {
+      baseIntervalMinutes: 60, windows: [
+        { start: '00:00', end: '02:00', intervalMinutes: 15 },
+        { start: '23:00', end: '00:30', intervalMinutes: 15 },
+      ],
+    } }),
+  ]) {
+    assert.equal((await request(policies, { key, body })).status, 400, body);
+  }
+  const touching = await request(policies, {
+    key, body: JSON.stringify({ name: 'Touching', json: {
+      baseIntervalMinutes: 60,
+      windows: [
+        { start: '22:00', end: '00:00', intervalMinutes: 120 },
+        { start: '00:00', end: '03:00', intervalMinutes: 30 },
+      ],
+    } }),
+  });
+  assert.equal(touching.status, 201);
+
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  assert.equal((await request('/api/configurations/' + policy.id, { key })).status, 404);
+  assert.equal((await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: policy.id }),
+  })).status, 404);
+  assert.equal((await request(policies + '/' + config.id, { key })).status, 404);
+  assert.equal((await request('/api/configurations/' + policy.id + '/archive', {
+    key, method: 'POST',
+  })).status, 404);
+  assert.equal((await request(policies + '/' + config.id + '/archive', {
+    key, method: 'POST',
+  })).status, 404);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const updatedBody = {
+    baseIntervalMinutes: 90,
+    windows: [{ start: '23:00', end: '06:00', intervalMinutes: 180 }],
+  };
+  const updatedResponse = await request(location, {
+    key, method: 'PUT', body: JSON.stringify({ name: 'Quiet', json: updatedBody }),
+  });
+  assert.equal(updatedResponse.status, 200);
+  const updated = await updatedResponse.json();
+  assert.equal(updated.name, 'Quiet');
+  assert.equal(updated.version, 2);
+  assert.ok(updated.updatedAt > policy.updatedAt);
+  assert.deepEqual(updated.json, updatedBody);
+  assert.equal((await request(location, {
+    key, method: 'PUT', body: JSON.stringify({ json: { baseIntervalMinutes: 0 } }),
+  })).status, 400);
+  assert.equal((await (await request(location, { key })).json()).version, 2);
+
+  const archivePath = location + '/archive';
+  const archived = await request(archivePath, { key, method: 'POST' });
+  assert.equal(archived.status, 200);
+  const archivedPolicy = await archived.json();
+  assert.ok(archivedPolicy.archivedAt);
+  assert.equal((await (await request(archivePath, { key, method: 'POST' })).json()).archivedAt,
+    archivedPolicy.archivedAt);
+  assert.equal((await request(location, {
+    key, method: 'PUT', body: JSON.stringify({ json: { baseIntervalMinutes: 5 } }),
+  })).status, 409);
+  assert.equal((await request(archivePath, { key, method: 'GET' })).status, 405);
+});
+
+test('synchronization returns the effective Polling Policy and changes its ETag when policy changes', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const device = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Mac' }),
+  })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"id":9007199254740993}}',
+  })).json();
+  await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  });
+  const delivery = '/api/device/assignments';
+  const first = await request(delivery, { key: device.key });
+  assert.equal(first.status, 200);
+  const firstRaw = await first.text();
+  assert.match(firstRaw, /"id":9007199254740993/);
+  assert.deepEqual(JSON.parse(firstRaw).pollingPolicy, null);
+  const firstEtag = first.headers.get('etag');
+  assert.equal((await request(delivery, { key: device.key, ifNoneMatch: firstEtag })).status, 304);
+
+  const createPolicy = async (name, policy) => (await request('/api/polling-policies', {
+    key, body: JSON.stringify({ name, json: policy }),
+  })).json();
+  const dayPolicy = await createPolicy('Day', {
+    baseIntervalMinutes: 60,
+    windows: [{ start: '07:00', end: '08:00', intervalMinutes: 30 }],
+  });
+  assert.equal((await request('/api/polling-policies/default', { key })).status, 200);
+  assert.deepEqual(await (await request('/api/polling-policies/default', { key })).json(), {
+    policyId: null,
+  });
+  assert.equal((await request('/api/polling-policies/default', {
+    key, method: 'PUT', body: '{}',
+  })).status, 400);
+  assert.equal((await request('/api/polling-policies/default', {
+    key, method: 'PUT', body: JSON.stringify({ policyId: 'missing' }),
+  })).status, 404);
+  const setDefault = await request('/api/polling-policies/default', {
+    key, method: 'PUT', body: JSON.stringify({ policyId: dayPolicy.id }),
+  });
+  assert.equal(setDefault.status, 200);
+  assert.deepEqual(await setDefault.json(), { policyId: dayPolicy.id });
+  assert.deepEqual(await (await request('/api/polling-policies/default', { key })).json(), {
+    policyId: dayPolicy.id,
+  });
+
+  const withDefaultResponse = await request(delivery, { key: device.key, ifNoneMatch: firstEtag });
+  assert.equal(withDefaultResponse.status, 200);
+  const withDefault = await withDefaultResponse.json();
+  assert.deepEqual(withDefault.pollingPolicy, {
+    id: dayPolicy.id, name: 'Day', version: 1, updatedAt: dayPolicy.updatedAt, json: dayPolicy.json,
+  });
+  assert.deepEqual(withDefault.assignments, JSON.parse(firstRaw).assignments);
+  const defaultEtag = withDefaultResponse.headers.get('etag');
+  assert.notEqual(defaultEtag, firstEtag);
+  assert.equal((await request(delivery, {
+    key: device.key, ifNoneMatch: defaultEtag,
+  })).status, 304);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const updatedPolicy = await (await request('/api/polling-policies/' + dayPolicy.id, {
+    key, method: 'PUT', body: JSON.stringify({ json: { baseIntervalMinutes: 120, windows: [] } }),
+  })).json();
+  assert.equal(updatedPolicy.version, 2);
+  const changedResponse = await request(delivery, { key: device.key, ifNoneMatch: defaultEtag });
+  assert.equal(changedResponse.status, 200);
+  const changed = await changedResponse.json();
+  assert.equal(changed.pollingPolicy.version, 2);
+  assert.deepEqual(changed.pollingPolicy.json, { baseIntervalMinutes: 120, windows: [] });
+  const changedEtag = changedResponse.headers.get('etag');
+  assert.notEqual(changedEtag, defaultEtag);
+  assert.equal((await request(delivery, {
+    key: device.key, ifNoneMatch: changedEtag,
+  })).status, 304);
+
+  const nightPolicy = await createPolicy('Night', {
+    baseIntervalMinutes: 30,
+    windows: [{ start: '22:00', end: '07:00', intervalMinutes: 240 }],
+  });
+  const devicePolicyPath = '/api/devices/' + device.id + '/polling-policy';
+  assert.equal((await request(devicePolicyPath, {
+    key: device.key, method: 'PUT', body: JSON.stringify({ policyId: nightPolicy.id }),
+  })).status, 401);
+  assert.equal((await request(devicePolicyPath, {
+    key, method: 'PUT', body: '{}',
+  })).status, 400);
+  assert.equal((await request(devicePolicyPath, {
+    key, method: 'PUT', body: JSON.stringify({ policyId: 'missing' }),
+  })).status, 404);
+  const selected = await request(devicePolicyPath, {
+    key, method: 'PUT', body: JSON.stringify({ policyId: nightPolicy.id }),
+  });
+  assert.equal(selected.status, 200);
+  assert.deepEqual(await selected.json(), { id: device.id, pollingPolicyId: nightPolicy.id });
+  const stored = (await (await request('/api/devices', { key })).json())
+    .find(({ id }) => id === device.id);
+  assert.equal(stored.pollingPolicyId, nightPolicy.id);
+  assert.equal(stored.effectivePollingPolicyId, nightPolicy.id);
+  const nightResponse = await request(delivery, { key: device.key, ifNoneMatch: changedEtag });
+  assert.equal(nightResponse.status, 200);
+  const night = await nightResponse.json();
+  assert.equal(night.pollingPolicy.id, nightPolicy.id);
+  assert.deepEqual(night.pollingPolicy.json, nightPolicy.json);
+  const nightEtag = nightResponse.headers.get('etag');
+
+  const cleared = await request(devicePolicyPath, {
+    key, method: 'PUT', body: JSON.stringify({ policyId: null }),
+  });
+  assert.equal(cleared.status, 200);
+  const backToDefault = await request(delivery, { key: device.key, ifNoneMatch: nightEtag });
+  assert.equal(backToDefault.status, 200);
+  const fallback = await backToDefault.json();
+  assert.equal(fallback.pollingPolicy.id, dayPolicy.id);
+  assert.equal(fallback.pollingPolicy.version, 2);
+  const fallbackEtag = backToDefault.headers.get('etag');
+
+  await request('/api/devices/' + device.id + '/archive', { key, method: 'POST' });
+  assert.equal((await request(devicePolicyPath, {
+    key, method: 'PUT', body: JSON.stringify({ policyId: nightPolicy.id }),
+  })).status, 409);
+  assert.equal((await request(devicePolicyPath, {
+    key, method: 'PUT', body: JSON.stringify({ policyId: null }),
+  })).status, 409);
+
+  const secondDevice = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Laptop' }),
+  })).json();
+  await request('/api/devices/' + secondDevice.id + '/polling-policy', {
+    key, method: 'PUT', body: JSON.stringify({ policyId: nightPolicy.id }),
+  });
+  await request('/api/polling-policies/' + nightPolicy.id + '/archive', {
+    key, method: 'POST',
+  });
+  const afterArchive = (await (await request('/api/devices', { key })).json())
+    .find(({ id }) => id === secondDevice.id);
+  assert.equal(afterArchive.pollingPolicyId, null);
+  assert.equal(afterArchive.effectivePollingPolicyId, dayPolicy.id);
+  const archivedDelivery = (await (await request(delivery, {
+    key: secondDevice.key, ifNoneMatch: fallbackEtag,
+  })).json()).pollingPolicy;
+  assert.equal(archivedDelivery.id, dayPolicy.id);
+  assert.equal((await request('/api/devices/' + secondDevice.id + '/polling-policy', {
+    key, method: 'PUT', body: JSON.stringify({ policyId: nightPolicy.id }),
+  })).status, 404);
+  assert.equal((await request('/api/polling-policies/default', {
+    key, method: 'PUT', body: JSON.stringify({ policyId: nightPolicy.id }),
+  })).status, 404);
+});
+
+test('owner creates, updates, archives and selects Polling Policies in the UI', async () => {
+  const request = setup();
+  const list = await request('/polling-policies', { owner: true });
+  assert.equal(list.status, 200);
+  const listHtml = await list.text();
+  assert.match(listHtml, /Create a polling policy/);
+  assert.match(listHtml, /No polling policies yet/);
+
+  const invalid = await request('/polling-policies', {
+    owner: true,
+    form: {
+      name: 'Overlap',
+      json: JSON.stringify({
+        baseIntervalMinutes: 60,
+        windows: [
+          { start: '22:00', end: '03:00', intervalMinutes: 15 },
+          { start: '02:00', end: '04:00', intervalMinutes: 15 },
+        ],
+      }),
+    },
+  });
+  assert.equal(invalid.status, 400);
+  assert.match(await invalid.text(), /Polling windows must not overlap/);
+  const deep = '{"baseIntervalMinutes":60,"extra":'
+    + '['.repeat(1000) + '0' + ']'.repeat(1000) + '}';
+  const tooDeep = await request('/polling-policies', {
+    owner: true, form: { name: 'Deep', json: deep },
+  });
+  assert.equal(tooDeep.status, 400);
+  assert.match(await tooDeep.text(), /JSON exceeds the nesting limit/);
+
+  const source = JSON.stringify({
+    baseIntervalMinutes: 60,
+    windows: [{ start: '22:00', end: '07:00', intervalMinutes: 240 }],
+  });
+  const created = await request('/polling-policies', {
+    owner: true, form: { name: 'Quiet <hours>', json: source },
+  });
+  assert.equal(created.status, 303);
+  const location = created.headers.get('location');
+  const detail = await (await request(location, { owner: true })).text();
+  assert.match(detail, /Version 1[\s\S]*Quiet &lt;hours&gt;/);
+  assert.match(detail, /Update polling policy/);
+
+  const updateInvalid = await request(location, {
+    owner: true, form: { name: 'Quiet', json: '{"baseIntervalMinutes":0}' },
+  });
+  assert.equal(updateInvalid.status, 400);
+  assert.match(await updateInvalid.text(), /baseIntervalMinutes must be a positive integer/);
+  const updated = await request(location, {
+    owner: true,
+    form: {
+      name: 'Quiet',
+      json: JSON.stringify({ baseIntervalMinutes: 90 }),
+    },
+  });
+  assert.equal(updated.status, 303);
+  const updatedDetail = await (await request(location, { owner: true })).text();
+  assert.match(updatedDetail, /Version 2/);
+
+  const policyId = location.split('/').at(-1);
+  const setDefault = await request('/polling-policies/default', {
+    owner: true, form: { policyId },
+  });
+  assert.equal(setDefault.status, 303);
+  const afterDefault = await (await request('/polling-policies', { owner: true })).text();
+  assert.match(afterDefault, /Quiet[\s\S]*Default/);
+
+  const register = await request('/devices', {
+    owner: true, origin: 'null', fetchSite: 'same-origin', form: { name: 'Mac' },
+  });
+  assert.equal(register.status, 201);
+  const key = (await register.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  const devicesHtml = await (await request('/devices', { owner: true })).text();
+  assert.match(devicesHtml, /Polling policy: Default \(Quiet\) · Effective: Quiet \(version 2\)/);
+  const deviceId = devicesHtml.match(/action="\/devices\/([^"]+)\/archive"/)[1];
+  const selected = await request('/devices/' + deviceId + '/polling-policy', {
+    owner: true, form: { policyId },
+  });
+  assert.equal(selected.status, 303);
+  const selectedHtml = await (await request('/devices', { owner: true })).text();
+  assert.match(selectedHtml, /<option value="[^"]+" selected>Quiet \(version 2\)<\/option>/);
+  const delivery = await (await request('/api/device/assignments', { key })).json();
+  assert.deepEqual(delivery.pollingPolicy.json, { baseIntervalMinutes: 90 });
+
+  const archived = await request(location + '/archive', { owner: true, form: {} });
+  assert.equal(archived.status, 303);
+  const archivedDetail = await (await request(location, { owner: true })).text();
+  assert.match(archivedDetail, /Archived <time/);
+  assert.doesNotMatch(archivedDetail, /Update polling policy/);
+  const afterArchive = await (await request('/api/device/assignments', { key })).json();
+  assert.equal(afterArchive.pollingPolicy, null);
+  const devicesAfter = await (await request('/devices', { owner: true })).text();
+  assert.match(devicesAfter, /Polling policy: Default \(None\) · Effective: None/);
 });
 
 test('administrative key API replaces and revokes the administrative key', async () => {

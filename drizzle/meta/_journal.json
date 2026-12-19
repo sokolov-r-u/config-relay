@@ -6,6 +6,7 @@
     { "idx": 1, "version": "6", "when": 1797379200000, "tag": "0001_devices_and_assignments", "breakpoints": true },
     { "idx": 2, "version": "6", "when": 1797465600000, "tag": "0002_applied_state", "breakpoints": true },
     { "idx": 3, "version": "6", "when": 1797552000000, "tag": "0003_application_failures", "breakpoints": true },
-    { "idx": 4, "version": "6", "when": 1797638400000, "tag": "0004_archive_and_revocation", "breakpoints": true }
+    { "idx": 4, "version": "6", "when": 1797638400000, "tag": "0004_archive_and_revocation", "breakpoints": true },
+    { "idx": 5, "version": "6", "when": 1797724800000, "tag": "0005_polling_policies", "breakpoints": true }
   ]
 }
