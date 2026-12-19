@@ -10,6 +10,7 @@ function setup() {
   sqlite.exec(readFileSync(new URL('../drizzle/0001_devices_and_assignments.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0002_applied_state.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../drizzle/0003_application_failures.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../drizzle/0004_archive_and_revocation.sql', import.meta.url), 'utf8'));
   const env = {
     DB: {
       prepare(sql) {
@@ -75,7 +76,7 @@ test('API creates, lists and reads with the current key and rejects former keys'
   const configuration = await (await request(location, { key })).json();
   assert.deepEqual(configuration, {
     id: location.split('/').at(-1), name: 'Router', json: null, version: 1,
-    updatedAt: configuration.updatedAt,
+    updatedAt: configuration.updatedAt, archivedAt: null,
   });
   assert.equal(new Date(configuration.updatedAt).toISOString(), configuration.updatedAt);
   const { json: _, ...metadata } = configuration;
@@ -621,4 +622,318 @@ test('application failure history expires after 30 days while active failures st
   assert.ok(failures[0].clearedAt);
   page = await (await request('/devices', { owner: true })).text();
   assert.match(page, /Recent failure/);
+});
+
+async function issueAdminKey(request) {
+  const response = await request('/admin-key', { owner: true, form: { action: 'issue' } });
+  return (await response.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+}
+
+test('removing an Assignment stops delivery, preserves records and allows reassigning', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const device = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Router' }),
+  })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  const assignment = await (await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  })).json();
+  await request('/api/device/assignments/' + assignment.id + '/applied', {
+    key: device.key, body: '{"version":1}',
+  });
+  await request('/api/device/assignments/' + assignment.id + '/failed', {
+    key: device.key,
+    body: JSON.stringify({ version: 1, code: 'invalid_json', message: 'Bad', attemptId: 'a1' }),
+  });
+
+  assert.equal((await request('/api/assignments/' + assignment.id, {
+    key: device.key, method: 'DELETE',
+  })).status, 401);
+  const removed = await request('/api/assignments/' + assignment.id, { key, method: 'DELETE' });
+  assert.equal(removed.status, 204);
+  assert.equal(await removed.text(), '');
+  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), []);
+  const failures = await (await request('/api/failures', { key })).json();
+  assert.ok(failures.some(({ assignmentId, clearedAt }) => (
+    assignmentId === assignment.id && clearedAt
+  )));
+  const devices = await (await request('/api/devices', { key })).json();
+  const afterRemoval = devices.find(({ id }) => id === device.id);
+  assert.deepEqual(afterRemoval.assignments, []);
+  assert.ok(afterRemoval.lastContact);
+  assert.equal((await request('/api/assignments/' + assignment.id, {
+    key, method: 'DELETE',
+  })).status, 404);
+  const record = request.sqlite.prepare(
+    'SELECT applied_version AS appliedVersion, removed_at AS removedAt FROM assignments WHERE id = ?',
+  ).get(assignment.id);
+  assert.equal(record.appliedVersion, 1);
+  assert.ok(record.removedAt);
+
+  const reassigned = await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  });
+  assert.equal(reassigned.status, 201);
+  assert.equal((await reassigned.json()).id, assignment.id);
+  const redelivered = await request('/api/device/assignments', { key: device.key });
+  assert.equal(redelivered.status, 200);
+  assert.equal((await redelivered.json()).length, 1);
+  const reassignedDevices = await (await request('/api/devices', { key })).json();
+  const reassignedAssignment = reassignedDevices.find(({ id }) => id === device.id).assignments[0];
+  assert.equal(reassignedAssignment.appliedVersion, null);
+  assert.equal(reassignedAssignment.appliedAt, null);
+
+  const page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, new RegExp('action="/assignments/' + assignment.id + '/remove"'));
+  const removedInUi = await request('/assignments/' + assignment.id + '/remove', {
+    owner: true, form: {},
+  });
+  assert.equal(removedInUi.status, 303);
+  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), []);
+});
+
+test('archiving a Configuration removes it from delivery and preserves application records', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const device = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Router' }),
+  })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  const assignment = await (await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  })).json();
+  const delivered = await request('/api/device/assignments', { key: device.key });
+  assert.equal((await delivered.json()).length, 1);
+  await request('/api/device/assignments/' + assignment.id + '/applied', {
+    key: device.key, body: '{"version":1}',
+  });
+  await request('/api/device/assignments/' + assignment.id + '/failed', {
+    key: device.key,
+    body: JSON.stringify({ version: 1, code: 'invalid_json', message: 'Bad', attemptId: 'a1' }),
+  });
+  const archivePath = '/api/configurations/' + config.id + '/archive';
+  assert.equal((await request(archivePath, { key: device.key, method: 'POST' })).status, 401);
+  const archived = await request(archivePath, { key, method: 'POST' });
+  assert.equal(archived.status, 200);
+  const archivedConfig = await archived.json();
+  assert.equal(new Date(archivedConfig.archivedAt).toISOString(), archivedConfig.archivedAt);
+  const again = await (await request(archivePath, { key, method: 'POST' })).json();
+  assert.equal(again.archivedAt, archivedConfig.archivedAt);
+  const read = await (await request('/api/configurations/' + config.id, { key })).json();
+  assert.equal(read.archivedAt, archivedConfig.archivedAt);
+  assert.equal((await request('/api/configurations/' + config.id, {
+    key, method: 'PUT', body: '{"json":2}',
+  })).status, 409);
+  const other = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Laptop' }),
+  })).json();
+  assert.equal((await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: other.id, configurationId: config.id }),
+  })).status, 404);
+  assert.deepEqual(await (await request('/api/device/assignments', { key: device.key })).json(), []);
+  const failures = await (await request('/api/failures', { key })).json();
+  assert.ok(failures.some(({ configurationId, deviceName }) => (
+    configurationId === config.id && deviceName === 'Router'
+  )));
+  const record = request.sqlite.prepare(
+    'SELECT applied_version AS appliedVersion FROM assignments WHERE id = ?',
+  ).get(assignment.id);
+  assert.equal(record.appliedVersion, 1);
+  assert.equal((await request(archivePath, { key, method: 'GET' })).status, 405);
+
+  const detail = await (await request('/configurations/' + config.id, { owner: true })).text();
+  assert.match(detail, /Archived <time/);
+  assert.doesNotMatch(detail, /Update configuration/);
+
+  const formCreated = await request('/configurations', {
+    owner: true, form: { name: 'FormConfig', json: '{"enabled":true}' },
+  });
+  const formId = formCreated.headers.get('location').split('/').at(-1);
+  const before = await (await request('/configurations/' + formId, { owner: true })).text();
+  assert.match(before, /Archive configuration/);
+  const archiveForm = await request('/configurations/' + formId + '/archive', {
+    owner: true, form: {},
+  });
+  assert.equal(archiveForm.status, 303);
+  const after = await (await request('/configurations/' + formId, { owner: true })).text();
+  assert.match(after, /Archived <time/);
+  assert.doesNotMatch(after, /Update configuration/);
+  assert.equal((await request('/configurations/' + formId, {
+    owner: true, form: { name: 'FormConfig', json: '{"enabled":false}' },
+  })).status, 409);
+});
+
+test('owner replaces and revokes Device keys while preserving identity, Assignments and history', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const device = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Router' }),
+  })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  const assignment = await (await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  })).json();
+  await request('/api/device/assignments/' + assignment.id + '/applied', {
+    key: device.key, body: '{"version":1}',
+  });
+  await request('/api/device/assignments/' + assignment.id + '/failed', {
+    key: device.key,
+    body: JSON.stringify({ version: 1, code: 'invalid_json', message: 'Bad', attemptId: 'a1' }),
+  });
+  const before = (await (await request('/api/devices', { key })).json())
+    .find(({ id }) => id === device.id);
+
+  const keyPath = '/api/devices/' + device.id + '/key';
+  assert.equal((await request(keyPath, { key: device.key, method: 'POST' })).status, 401);
+  assert.equal((await request(keyPath, { key: device.key, method: 'DELETE' })).status, 401);
+  const replaced = await request(keyPath, { key, method: 'POST' });
+  assert.equal(replaced.status, 201);
+  const replacement = await replaced.json();
+  assert.equal(replacement.id, device.id);
+  assert.match(replacement.key, /^[0-9a-f]{64}$/);
+  assert.notEqual(replacement.key, device.key);
+  assert.equal((await request('/api/device/assignments', { key: device.key })).status, 401);
+  const afterReplace = await request('/api/device/assignments', { key: replacement.key });
+  assert.equal(afterReplace.status, 200);
+  assert.equal((await afterReplace.json()).length, 1);
+  const after = (await (await request('/api/devices', { key })).json())
+    .find(({ id }) => id === device.id);
+  assert.equal(after.name, before.name);
+  assert.deepEqual(after.assignments, before.assignments);
+  assert.equal(after.assignments[0].appliedVersion, 1);
+  assert.ok(after.lastContact);
+  const failures = await (await request('/api/failures', { key })).json();
+  assert.ok(failures.some(({ deviceId, configurationId }) => (
+    deviceId === device.id && configurationId === config.id
+  )));
+
+  const revoked = await request(keyPath, { key, method: 'DELETE' });
+  assert.equal(revoked.status, 204);
+  assert.equal((await request('/api/device/assignments', { key: replacement.key })).status, 401);
+  assert.equal((await request('/api/device/assignments/' + assignment.id + '/applied', {
+    key: replacement.key, body: '{"version":1}',
+  })).status, 401);
+  const revokedDevice = (await (await request('/api/devices', { key })).json())
+    .find(({ id }) => id === device.id);
+  assert.equal(revokedDevice.archivedAt, null);
+  assert.ok(revokedDevice.keyRevokedAt);
+  assert.equal(revokedDevice.assignments[0].appliedVersion, 1);
+
+  const reissued = await request(keyPath, { key, method: 'POST' });
+  assert.equal(reissued.status, 201);
+  const reissuedKey = (await reissued.json()).key;
+  assert.equal((await request('/api/device/assignments', { key: reissuedKey })).status, 200);
+  assert.equal((await request('/api/devices/missing/key', { key, method: 'POST' })).status, 404);
+  assert.equal((await request('/api/devices/missing/key', { key, method: 'DELETE' })).status, 404);
+  assert.equal((await request(keyPath, { key, method: 'PUT' })).status, 405);
+
+  const page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, new RegExp('action="/devices/' + device.id + '/key"'));
+  const uiReplaced = await request('/devices/' + device.id + '/key', {
+    owner: true, form: { action: 'replace' },
+  });
+  assert.equal(uiReplaced.status, 200);
+  const uiKey = (await uiReplaced.text()).match(/<pre>([0-9a-f]{64})<\/pre>/)[1];
+  assert.equal((await request('/api/device/assignments', { key: reissuedKey })).status, 401);
+  assert.equal((await request('/api/device/assignments', { key: uiKey })).status, 200);
+  const uiRevoked = await request('/devices/' + device.id + '/key', {
+    owner: true, form: { action: 'revoke' },
+  });
+  assert.equal(uiRevoked.status, 303);
+  assert.equal((await request('/api/device/assignments', { key: uiKey })).status, 401);
+});
+
+test('archiving a Device revokes its key, removes it from assignment and preserves records', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const device = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Router' }),
+  })).json();
+  const config = await (await request('/api/configurations', {
+    key, body: '{"name":"Settings","json":{"enabled":true}}',
+  })).json();
+  const extra = await (await request('/api/configurations', {
+    key, body: '{"name":"Extra","json":null}',
+  })).json();
+  const assignment = await (await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: config.id }),
+  })).json();
+  await request('/api/device/assignments/' + assignment.id + '/applied', {
+    key: device.key, body: '{"version":1}',
+  });
+  await request('/api/device/assignments/' + assignment.id + '/failed', {
+    key: device.key,
+    body: JSON.stringify({ version: 1, code: 'invalid_json', message: 'Bad', attemptId: 'a1' }),
+  });
+
+  const archivePath = '/api/devices/' + device.id + '/archive';
+  assert.equal((await request(archivePath, { key: device.key, method: 'POST' })).status, 401);
+  const archived = await request(archivePath, { key, method: 'POST' });
+  assert.equal(archived.status, 200);
+  const archivedDevice = await archived.json();
+  assert.ok(archivedDevice.archivedAt);
+  assert.ok(archivedDevice.keyRevokedAt);
+  assert.equal((await request('/api/device/assignments', { key: device.key })).status, 401);
+  assert.equal((await request('/api/device/assignments/' + assignment.id + '/applied', {
+    key: device.key, body: '{"version":1}',
+  })).status, 401);
+  assert.equal((await request('/api/devices/' + device.id + '/key', { key, method: 'POST' })).status, 409);
+  assert.equal((await request('/api/assignments', {
+    key, body: JSON.stringify({ deviceId: device.id, configurationId: extra.id }),
+  })).status, 404);
+
+  const devices = await (await request('/api/devices', { key })).json();
+  const stored = devices.find(({ id }) => id === device.id);
+  assert.ok(stored.archivedAt);
+  assert.ok(stored.keyRevokedAt);
+  assert.equal(stored.assignments.length, 1);
+  assert.equal(stored.assignments[0].appliedVersion, 1);
+  const failures = await (await request('/api/failures', { key })).json();
+  assert.ok(failures.some(({ deviceId, configurationId }) => (
+    deviceId === device.id && configurationId === config.id
+  )));
+
+  const page = await (await request('/devices', { owner: true })).text();
+  assert.match(page, /Archived devices[\s\S]*Router/);
+  const second = await (await request('/api/devices', {
+    key, body: JSON.stringify({ name: 'Second' }),
+  })).json();
+  const before = await (await request('/devices', { owner: true })).text();
+  assert.match(before, new RegExp('action="/devices/' + second.id + '/archive"'));
+  const archivedInUi = await request('/devices/' + second.id + '/archive', {
+    owner: true, form: {},
+  });
+  assert.equal(archivedInUi.status, 303);
+  const after = await (await request('/devices', { owner: true })).text();
+  assert.match(after, /Archived devices[\s\S]*Second/);
+  assert.equal((await request('/api/device/assignments', { key: second.key })).status, 401);
+});
+
+test('administrative key API replaces and revokes the administrative key', async () => {
+  const request = setup();
+  const key = await issueAdminKey(request);
+  const api = '/api/admin-key';
+  assert.equal((await request(api)).status, 401);
+  assert.equal((await request(api, { method: 'POST' })).status, 401);
+  const replaced = await request(api, { key, method: 'POST' });
+  assert.equal(replaced.status, 201);
+  const newKey = (await replaced.json()).key;
+  assert.match(newKey, /^[0-9a-f]{64}$/);
+  assert.notEqual(newKey, key);
+  assert.equal((await request('/api/configurations', { key })).status, 401);
+  assert.equal((await request('/api/configurations', { key: newKey })).status, 200);
+  assert.equal((await request(api, { key: newKey, method: 'PUT' })).status, 405);
+  const revoked = await request(api, { key: newKey, method: 'DELETE' });
+  assert.equal(revoked.status, 204);
+  assert.equal(await revoked.text(), '');
+  assert.equal((await request('/api/configurations', { key: newKey })).status, 401);
+  assert.equal((await request(api, { key: newKey, method: 'DELETE' })).status, 401);
+  assert.equal((await request(api, { key: newKey, method: 'GET' })).status, 401);
 });
