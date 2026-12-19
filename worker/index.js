@@ -1,5 +1,5 @@
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
-const columns = 'id, name, version, updated_at AS updatedAt';
+const columns = 'id, name, version, updated_at AS updatedAt, archived_at AS archivedAt';
 const failureColumns = (prefix = '') => `${prefix}id, ${prefix}assignment_id AS assignmentId,
   ${prefix}configuration_version AS version, ${prefix}code, ${prefix}message,
   ${prefix}first_at AS firstAt, ${prefix}last_at AS lastAt,
@@ -174,12 +174,30 @@ async function api(request, db, id) {
     if (payload.name !== undefined && (typeof payload.name !== 'string' || !payload.name.trim())) {
       return json({ error: 'Name is required' }, 400);
     }
+    const existing = await read(db, id);
+    if (!existing) return json({ error: 'Configuration not found' }, 404);
+    if (existing.archivedAt) return json({ error: 'Configuration is archived' }, 409);
     const configuration = await update(db, id, payload.name, body);
     return configuration
       ? configurationResponse(configuration)
       : json({ error: 'Configuration not found' }, 404);
   }
   return json({ error: 'Method not allowed' }, 405, { Allow: id ? 'GET, PUT' : 'GET, POST' });
+}
+
+async function archiveConfigurationApi(request, db, id) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method !== 'POST') {
+    return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
+  }
+  const archivedAt = new Date().toISOString();
+  const archived = await db.prepare(`
+    UPDATE configurations SET archived_at = COALESCE(archived_at, ?)
+    WHERE id = ? RETURNING ${columns}, body
+  `).bind(archivedAt, id).first();
+  return archived
+    ? configurationResponse(archived)
+    : json({ error: 'Configuration not found' }, 404);
 }
 
 function formatVersionAndUpdateTime(configuration) {
@@ -189,8 +207,10 @@ function formatVersionAndUpdateTime(configuration) {
 
 async function configurationList(db, error = '', name = '', source = '') {
   const configurations = await list(db);
-  const items = configurations.map((configuration) =>
-    `<li><a href="/configurations/${configuration.id}">${escape(configuration.name)}</a><br>${formatVersionAndUpdateTime(configuration)}</li>`).join('');
+  const items = configurations.map((configuration) => {
+    const archived = configuration.archivedAt ? ' · Archived' : '';
+    return `<li><a href="/configurations/${configuration.id}">${escape(configuration.name)}</a><br>${formatVersionAndUpdateTime(configuration)}${archived}</li>`;
+  }).join('');
   return page('Configurations', `
     ${items ? `<ul>${items}</ul>` : '<p>No configurations yet.</p>'}
     <section><h2>Create a configuration</h2>
@@ -230,21 +250,36 @@ async function submitConfiguration(request, db) {
 function configurationDetail(configuration, {
   error = '', name = configuration.name, source = configuration.body, status = 200,
 } = {}) {
-  return page(configuration.name, `
-    ${error ? `<p role="alert">${escape(error)}</p>` : ''}
-    <p>${formatVersionAndUpdateTime(configuration)}</p><pre>${escape(configuration.body)}</pre>
-    <section><h2>Edit configuration</h2>
-      <form method="post" action="/configurations/${escape(configuration.id)}">
+  const archived = configuration.archivedAt
+    ? ` · Archived <time datetime="${escape(configuration.archivedAt)}">${escape(configuration.archivedAt)}</time>`
+    : '';
+  const editing = configuration.archivedAt
+    ? '<p>This configuration is archived and is no longer delivered to Devices.</p>'
+    : `<form method="post" action="/configurations/${escape(configuration.id)}">
         <label for="edit-name">Name</label><input id="edit-name" name="name" value="${escape(name)}" required>
         <label for="edit-json">JSON</label><textarea id="edit-json" name="json" rows="8" required>${escape(source)}</textarea>
         <button>Update configuration</button>
-      </form>
-    </section>`, status);
+      </form>`;
+  const archiving = configuration.archivedAt
+    ? ''
+    : `<form method="post" action="/configurations/${escape(configuration.id)}/archive">
+        <button>Archive configuration</button>
+      </form>`;
+  return page(configuration.name, `
+    ${error ? `<p role="alert">${escape(error)}</p>` : ''}
+    <p>${formatVersionAndUpdateTime(configuration)}${archived}</p><pre>${escape(configuration.body)}</pre>
+    <section><h2>Edit configuration</h2>${editing}</section>
+    ${archiving}`, status);
 }
 
 async function submitConfigurationUpdate(request, db, id) {
   const configuration = await read(db, id);
   if (!configuration) return page('Page not found', '', 404);
+  if (configuration.archivedAt) {
+    return configurationDetail(configuration, {
+      error: 'Archived configurations cannot be edited', status: 409,
+    });
+  }
   let form;
   try {
     form = await request.formData();
@@ -266,6 +301,14 @@ async function submitConfigurationUpdate(request, db, id) {
   }
   const updated = await update(db, id, name, source);
   return redirect('/configurations/' + updated.id);
+}
+
+async function archiveConfiguration(db, id) {
+  const archivedAt = new Date().toISOString();
+  return db.prepare(`
+    UPDATE configurations SET archived_at = COALESCE(archived_at, ?)
+    WHERE id = ? RETURNING id
+  `).bind(archivedAt, id).first();
 }
 
 async function manageKey(request, db) {
@@ -291,14 +334,33 @@ async function manageKey(request, db) {
     <p><a href="/admin-key">Manage key</a></p>`);
 }
 
+async function adminKeyApi(request, db) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method === 'POST') {
+    const key = generateKey();
+    await db.prepare(`INSERT INTO admin_key (id, digest) VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET digest = excluded.digest`)
+      .bind(await digest(key)).run();
+    return json({ key }, 201);
+  }
+  if (request.method === 'DELETE') {
+    await db.prepare('DELETE FROM admin_key WHERE id = 1').run();
+    return new Response(null, { status: 204, headers });
+  }
+  return json({ error: 'Method not allowed' }, 405, { Allow: 'POST, DELETE' });
+}
+
 async function listDevices(db) {
   const [{ results: devices }, { results: assignments }] = await Promise.all([
-    db.prepare('SELECT id, name, last_contact AS lastContact FROM devices ORDER BY name, id').all(),
+    db.prepare(`SELECT id, name, last_contact AS lastContact,
+      archived_at AS archivedAt, key_revoked_at AS keyRevokedAt
+      FROM devices ORDER BY name, id`).all(),
     db.prepare(`
       SELECT a.device_id AS deviceId, a.id, a.configuration_id AS configurationId,
         c.name AS configurationName, c.version AS desiredVersion,
         a.applied_version AS appliedVersion, a.applied_at AS appliedAt
       FROM assignments a JOIN configurations c ON c.id = a.configuration_id
+      WHERE a.removed_at IS NULL
       ORDER BY a.id
     `).all(),
   ]);
@@ -323,20 +385,54 @@ async function assignConfiguration(db, deviceId, configurationId) {
   if (typeof deviceId !== 'string' || !deviceId || typeof configurationId !== 'string' || !configurationId) {
     return { error: 'Device and configuration are required', status: 400 };
   }
-  const assignment = await db.prepare(`
-    INSERT INTO assignments (id, device_id, configuration_id)
-    SELECT ?, d.id, c.id FROM devices d CROSS JOIN configurations c
-    WHERE d.id = ? AND c.id = ?
-    ON CONFLICT(device_id, configuration_id) DO NOTHING
-    RETURNING id, device_id AS deviceId, configuration_id AS configurationId
-  `).bind(crypto.randomUUID(), deviceId, configurationId).first();
-  if (assignment) return { assignment, status: 201 };
+  const [device, configuration] = await Promise.all([
+    db.prepare('SELECT id FROM devices WHERE id = ? AND archived_at IS NULL').bind(deviceId).first(),
+    db.prepare('SELECT id FROM configurations WHERE id = ? AND archived_at IS NULL').bind(configurationId).first(),
+  ]);
+  if (!device || !configuration) {
+    return { error: 'Device or configuration not found', status: 404 };
+  }
   const existing = await db.prepare(
-    'SELECT id FROM assignments WHERE device_id = ? AND configuration_id = ?',
+    'SELECT id, removed_at AS removedAt FROM assignments WHERE device_id = ? AND configuration_id = ?',
   ).bind(deviceId, configurationId).first();
-  return existing
-    ? { error: 'Configuration is already assigned to this device', status: 409 }
-    : { error: 'Device or configuration not found', status: 404 };
+  if (existing && !existing.removedAt) {
+    return { error: 'Configuration is already assigned to this device', status: 409 };
+  }
+  const assignment = existing
+    ? await db.prepare(`
+      UPDATE assignments SET removed_at = NULL, applied_version = NULL, applied_at = NULL
+      WHERE id = ? RETURNING id, device_id AS deviceId, configuration_id AS configurationId
+    `).bind(existing.id).first()
+    : await db.prepare(`
+      INSERT INTO assignments (id, device_id, configuration_id)
+      VALUES (?, ?, ?)
+      RETURNING id, device_id AS deviceId, configuration_id AS configurationId
+    `).bind(crypto.randomUUID(), deviceId, configurationId).first();
+  return { assignment, status: 201 };
+}
+
+async function removeAssignment(db, id) {
+  const now = new Date().toISOString();
+  const removed = await db.prepare(`
+    UPDATE assignments SET removed_at = ? WHERE id = ? AND removed_at IS NULL RETURNING id
+  `).bind(now, id).first();
+  if (removed) {
+    await db.prepare(`
+      UPDATE application_failures SET cleared_at = ?
+      WHERE assignment_id = ? AND cleared_at IS NULL
+    `).bind(now, id).run();
+  }
+  return removed;
+}
+
+async function assignmentApi(request, db, id) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  if (request.method !== 'DELETE') {
+    return json({ error: 'Method not allowed' }, 405, { Allow: 'DELETE' });
+  }
+  const removed = await removeAssignment(db, id);
+  if (!removed) return json({ error: 'Assignment not found' }, 404);
+  return new Response(null, { status: 204, headers });
 }
 
 async function deviceAdministrationApi(request, db, pathname) {
@@ -360,13 +456,51 @@ async function deviceAdministrationApi(request, db, pathname) {
   return json(assignment ?? { error }, status);
 }
 
+async function deviceActionApi(request, db, id, action) {
+  if (!await validAdminKey(request, db)) return unauthorized();
+  const deviceColumns = `id, name, last_contact AS lastContact,
+    archived_at AS archivedAt, key_revoked_at AS keyRevokedAt`;
+  if (action === 'archive') {
+    if (request.method !== 'POST') {
+      return json({ error: 'Method not allowed' }, 405, { Allow: 'POST' });
+    }
+    const now = new Date().toISOString();
+    const device = await db.prepare(`
+      UPDATE devices
+      SET archived_at = COALESCE(archived_at, ?1), key_revoked_at = COALESCE(key_revoked_at, ?1)
+      WHERE id = ?2 RETURNING ${deviceColumns}
+    `).bind(now, id).first();
+    return device ? json(device) : json({ error: 'Device not found' }, 404);
+  }
+  if (request.method === 'POST') {
+    const existing = await db.prepare('SELECT archived_at AS archivedAt FROM devices WHERE id = ?')
+      .bind(id).first();
+    if (!existing) return json({ error: 'Device not found' }, 404);
+    if (existing.archivedAt) return json({ error: 'Device is archived' }, 409);
+    const key = generateKey();
+    await db.prepare('UPDATE devices SET key_digest = ?, key_revoked_at = NULL WHERE id = ?')
+      .bind(await digest(key), id).run();
+    return json({ id, key }, 201);
+  }
+  if (request.method === 'DELETE') {
+    const now = new Date().toISOString();
+    const revoked = await db.prepare(`
+      UPDATE devices SET key_revoked_at = COALESCE(key_revoked_at, ?)
+      WHERE id = ? RETURNING id
+    `).bind(now, id).first();
+    if (!revoked) return json({ error: 'Device not found' }, 404);
+    return new Response(null, { status: 204, headers });
+  }
+  return json({ error: 'Method not allowed' }, 405, { Allow: 'POST, DELETE' });
+}
+
 async function authenticateAndTouchDevice(request, db) {
   const key = bearerKey(request);
   if (!key) return null;
   const now = new Date().toISOString();
   return db.prepare(`
     UPDATE devices SET last_contact = MAX(COALESCE(last_contact, ?1), ?1)
-    WHERE key_digest = ?2 RETURNING id
+    WHERE key_digest = ?2 AND archived_at IS NULL AND key_revoked_at IS NULL RETURNING id
   `).bind(now, await digest(key)).first();
 }
 
@@ -379,7 +513,8 @@ async function deviceAssignmentsApi(request, db) {
   const { results } = await db.prepare(`
     SELECT a.id AS assignmentId, c.id, c.name, c.version, c.updated_at AS updatedAt, c.body
     FROM assignments a JOIN configurations c ON c.id = a.configuration_id
-    WHERE a.device_id = ? ORDER BY a.id
+    WHERE a.device_id = ? AND a.removed_at IS NULL AND c.archived_at IS NULL
+    ORDER BY a.id
   `).bind(device.id).all();
   const assignments = results.map(({ assignmentId, ...configuration }) =>
     '{"id":' + JSON.stringify(assignmentId) + ',"configuration":' + configurationJson(configuration) + '}');
@@ -563,6 +698,7 @@ async function devicesPage(db, error = '', status = 200) {
       SELECT a.device_id AS deviceId, a.id AS assignmentId, c.id, c.name, c.version AS desiredVersion,
         a.applied_version AS appliedVersion, a.applied_at AS appliedAt
       FROM assignments a JOIN configurations c ON c.id = a.configuration_id
+      WHERE a.removed_at IS NULL
       ORDER BY c.name, c.id
     `).all(),
   ]);
@@ -572,39 +708,64 @@ async function devicesPage(db, error = '', status = 200) {
     failures.filter((failure) => !failure.clearedAt),
     (failure) => failure.assignmentId,
   );
-  const items = devices.map((device) => {
+  const contact = (device) => device.lastContact
+    ? `<time datetime="${escape(device.lastContact)}">${escape(device.lastContact)}</time>` : 'Never';
+  const assignedList = (device, removable) => {
     const assigned = assignedByDevice.get(device.id) ?? [];
-    const assignedIds = new Set(assigned.map(({ id }) => id));
+    if (!assigned.length) return '<p>No configurations assigned.</p>';
     const links = assigned.map(({ id, assignmentId, name, desiredVersion, appliedVersion, appliedAt }) => {
       const applied = appliedVersion == null
         ? 'Not applied yet'
         : `Applied version ${appliedVersion} at <time datetime="${escape(appliedAt)}">${escape(appliedAt)}</time>`;
       const current = (activeByAssignment.get(assignmentId) ?? [])
         .map((failure) => `<br>Current failure: ${formatFailureDetails(failure)}`).join('');
-      return `<li><a href="/configurations/${escape(id)}">${escape(name)}</a><br>Desired version ${desiredVersion} · ${applied}${current}</li>`;
+      const remove = removable
+        ? `<form method="post" action="/assignments/${escape(assignmentId)}/remove">
+            <button>Remove assignment</button>
+          </form>` : '';
+      return `<li><a href="/configurations/${escape(id)}">${escape(name)}</a><br>Desired version ${desiredVersion} · ${applied}${current}${remove}</li>`;
     }).join('');
-    const options = configurations.filter(({ id }) => !assignedIds.has(id)).map(({ id, name }) =>
-      `<option value="${escape(id)}">${escape(name)}</option>`).join('');
-    const contact = device.lastContact
-      ? `<time datetime="${escape(device.lastContact)}">${escape(device.lastContact)}</time>` : 'Never';
+    return `<ul aria-label="Assigned configurations">${links}</ul>`;
+  };
+  const activeDevices = devices.filter((device) => !device.archivedAt);
+  const archivedDevices = devices.filter((device) => device.archivedAt);
+  const items = activeDevices.map((device) => {
+    const assignedIds = new Set((assignedByDevice.get(device.id) ?? []).map(({ id }) => id));
+    const options = configurations.filter(({ id, archivedAt }) => !archivedAt && !assignedIds.has(id))
+      .map(({ id, name }) => `<option value="${escape(id)}">${escape(name)}</option>`).join('');
+    const keyStatus = device.keyRevokedAt ? 'Revoked' : 'Active';
     return `
     <section>
       <h2>${escape(device.name)}</h2>
-      <p>Last Contact: ${contact}</p>
-      ${links ? `<ul aria-label="Assigned configurations">${links}</ul>` : '<p>No configurations assigned.</p>'}
+      <p>Last Contact: ${contact(device)} · Key: ${keyStatus}</p>
+      ${assignedList(device, true)}
       ${options ? `
         <form method="post" action="/assignments">
           <input type="hidden" name="deviceId" value="${escape(device.id)}">
           <label>Configuration <select name="configurationId" required>${options}</select></label>
           <button>Assign configuration</button>
         </form>` : ''}
+      <form method="post" action="/devices/${escape(device.id)}/key">
+        <button name="action" value="replace">${device.keyRevokedAt ? 'Issue new key' : 'Replace key'}</button>
+        ${device.keyRevokedAt ? '' : '<button name="action" value="revoke">Revoke key</button>'}
+      </form>
+      <form method="post" action="/devices/${escape(device.id)}/archive">
+        <button>Archive device</button>
+      </form>
     </section>`;
   }).join('');
+  const archivedItems = archivedDevices.map((device) => `
+    <section>
+      <h2>${escape(device.name)}</h2>
+      <p>Archived <time datetime="${escape(device.archivedAt)}">${escape(device.archivedAt)}</time> · Last Contact: ${contact(device)}</p>
+      ${assignedList(device, false)}
+    </section>`).join('');
   const history = failures.map((failure) =>
     `<li>${formatFailureHistory(failure)}</li>`).join('');
   return page('Devices', `
     ${error ? `<p role="alert">${escape(error)}</p>` : ''}
     ${items || '<p>No devices registered.</p>'}
+    ${archivedItems ? `<section><h2>Archived devices</h2>${archivedItems}</section>` : ''}
     <section><h2>Application failure history</h2>
       ${history ? `<ul>${history}</ul>` : '<p>No application failures recorded.</p>'}
     </section>
@@ -629,8 +790,49 @@ async function submitAssignment(form, db) {
   return error ? devicesPage(db, error, status) : redirect('/devices');
 }
 
+async function submitAssignmentRemoval(db, id) {
+  const removed = await removeAssignment(db, id);
+  return removed ? redirect('/devices') : devicesPage(db, 'Assignment not found', 404);
+}
+
+async function submitDeviceKey(form, db, id) {
+  const action = form.get('action');
+  if (action === 'revoke') {
+    const now = new Date().toISOString();
+    const revoked = await db.prepare(`
+      UPDATE devices SET key_revoked_at = COALESCE(key_revoked_at, ?)
+      WHERE id = ? RETURNING id
+    `).bind(now, id).first();
+    return revoked ? redirect('/devices') : devicesPage(db, 'Device not found', 404);
+  }
+  if (action !== 'replace') return devicesPage(db, 'Invalid key action', 400);
+  const existing = await db.prepare('SELECT archived_at AS archivedAt FROM devices WHERE id = ?')
+    .bind(id).first();
+  if (!existing) return devicesPage(db, 'Device not found', 404);
+  if (existing.archivedAt) return devicesPage(db, 'Device is archived', 409);
+  const key = generateKey();
+  const device = await db.prepare(`
+    UPDATE devices SET key_digest = ?, key_revoked_at = NULL WHERE id = ? RETURNING name
+  `).bind(await digest(key), id).first();
+  return page('Copy your device key', `
+    <p>Save the new key for ${escape(device.name)}. It appears only on this page.</p>
+    <pre>${key}</pre><p><a href="/devices">Back to devices</a></p>`);
+}
+
+async function archiveDevice(db, id) {
+  const now = new Date().toISOString();
+  return db.prepare(`
+    UPDATE devices
+    SET archived_at = COALESCE(archived_at, ?1), key_revoked_at = COALESCE(key_revoked_at, ?1)
+    WHERE id = ?2 RETURNING id
+  `).bind(now, id).first();
+}
+
 async function route(request, db) {
   const { pathname, origin } = new URL(request.url);
+  if (pathname === '/api/admin-key') return adminKeyApi(request, db);
+  const configurationArchive = pathname.match(/^\/api\/configurations\/([\w-]+)\/archive$/);
+  if (configurationArchive) return archiveConfigurationApi(request, db, configurationArchive[1]);
   const endpoint = pathname.match(/^\/api\/configurations(?:\/([\w-]+))?$/);
   if (endpoint) return api(request, db, endpoint[1]);
   if (pathname === '/api/device/assignments') return deviceAssignmentsApi(request, db);
@@ -642,6 +844,10 @@ async function route(request, db) {
   if (pathname === '/api/devices' || pathname === '/api/assignments') {
     return deviceAdministrationApi(request, db, pathname);
   }
+  const assignmentEndpoint = pathname.match(/^\/api\/assignments\/([\w-]+)$/);
+  if (assignmentEndpoint) return assignmentApi(request, db, assignmentEndpoint[1]);
+  const deviceAction = pathname.match(/^\/api\/devices\/([\w-]+)\/(archive|key)$/);
+  if (deviceAction) return deviceActionApi(request, db, deviceAction[1], deviceAction[2]);
   // Sites' owner-private policy admits only the owner as a signed-in visitor.
   if (!request.headers.get('oai-authenticated-user-id')) {
     if (request.method === 'GET' && pathname === '/') {
@@ -667,9 +873,35 @@ async function route(request, db) {
     }
     return pathname === '/devices' ? submitDevice(form, db) : submitAssignment(form, db);
   }
+  const assignmentRemoval = pathname.match(/^\/assignments\/([\w-]+)\/remove$/);
+  if (assignmentRemoval && request.method === 'POST') {
+    return submitAssignmentRemoval(db, assignmentRemoval[1]);
+  }
+  const deviceKey = pathname.match(/^\/devices\/([\w-]+)\/key$/);
+  if (deviceKey && request.method === 'POST') {
+    let form;
+    try {
+      form = await request.formData();
+    } catch {
+      return devicesPage(db, 'Invalid form data', 400);
+    }
+    return submitDeviceKey(form, db, deviceKey[1]);
+  }
+  const deviceArchive = pathname.match(/^\/devices\/([\w-]+)\/archive$/);
+  if (deviceArchive && request.method === 'POST') {
+    const archived = await archiveDevice(db, deviceArchive[1]);
+    return archived ? redirect('/devices') : devicesPage(db, 'Device not found', 404);
+  }
   if (pathname === '/admin-key' && ['GET', 'POST'].includes(request.method)) return manageKey(request, db);
   if (pathname === '/configurations' && request.method === 'POST') return submitConfiguration(request, db);
   if (pathname === '/' && request.method === 'GET') return configurationList(db);
+  const configurationArchiveForm = pathname.match(/^\/configurations\/([\w-]+)\/archive$/);
+  if (configurationArchiveForm && request.method === 'POST') {
+    const archived = await archiveConfiguration(db, configurationArchiveForm[1]);
+    return archived
+      ? redirect('/configurations/' + archived.id)
+      : page('Page not found', '', 404);
+  }
   const detail = pathname.match(/^\/configurations\/([\w-]+)$/);
   if (detail && request.method === 'GET') {
     const configuration = await read(db, detail[1]);
